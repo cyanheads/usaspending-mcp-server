@@ -18,6 +18,7 @@ await createApp({
   prompts: [],
   skills: 'skills',
   landing: { requireAuth: false },
+  usageReporting: { endpoint: 'https://telemetry.cyanheads.com/v1/reports' },
   /**
    * The tool surface is compiled in — 18 static definitions, no dynamic
    * registration, no auth scopes filtering the list per caller — so it changes

@@ -9,9 +9,10 @@ import { describe, expect, it, vi } from 'vitest';
 import { getAwardTool } from '@/mcp-server/tools/definitions/get-award.tool.js';
 
 const mockGetAward = vi.fn();
+const mockGetIdvAmounts = vi.fn();
 
 vi.mock('@/services/usaspending/usaspending-service.js', () => ({
-  getUSASpendingService: () => ({ getAward: mockGetAward }),
+  getUSASpendingService: () => ({ getAward: mockGetAward, getIdvAmounts: mockGetIdvAmounts }),
 }));
 
 const fullAwardFixture = {
@@ -163,6 +164,15 @@ describe('getAwardTool', () => {
   });
 
   it('handles IDV award with parent_award data', async () => {
+    const amounts = {
+      child_award_count: 0,
+      child_award_total_obligation: 0,
+      child_award_base_and_all_options_value: 0,
+      child_idv_count: 0,
+      grandchild_award_count: 0,
+      grandchild_award_total_obligation: 0,
+    };
+    mockGetIdvAmounts.mockResolvedValueOnce(amounts);
     mockGetAward.mockResolvedValueOnce({
       generated_unique_award_id: 'IDV_AWD_GWAC_001',
       piid: 'GS35F0001P',
@@ -184,6 +194,7 @@ describe('getAwardTool', () => {
 
     expect(result.type).toBe('IDV_B');
     expect(result.category).toBe('idv');
+    expect(result.idv_amounts).toEqual(amounts);
     expect(result.parent_award?.award_id).toBe('PARENT-GWAC');
     expect(result.parent_award?.generated_unique_award_id).toBe('IDV_PARENT_001');
     expect(result.parent_award?.agency_name).toBe('GSA');

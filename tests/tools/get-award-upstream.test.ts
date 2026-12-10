@@ -29,6 +29,36 @@ const COST_SHARE_GRANT = 'ASST_NON_WA-2024-060_069';
 const LOAN = 'ASST_NON_P268K155150_091';
 const CONTRACT = 'CONT_AWD_36C10B22F0089_3600_47QTCA22D003G_4732';
 const IDV = 'CONT_IDV_47QTCA22D003G_4732';
+const IDV_WITH_ORDERS = 'CONT_IDV_H9240820D0004_9700';
+const IDV_WITH_GRANDCHILDREN = 'CONT_IDV_GS10F0201R_4730';
+
+const directOrderAmounts = {
+  child_award_count: 3,
+  child_award_total_obligation: 77_214_630.37,
+  child_award_base_and_all_options_value: 106_655_288.47,
+  child_idv_count: 0,
+  grandchild_award_count: 0,
+  grandchild_award_total_obligation: 0,
+};
+
+function serveIdvAmounts(
+  response: (signal?: AbortSignal | null) => Response | Promise<Response>,
+  awardId = IDV_WITH_ORDERS,
+) {
+  const fetch = vi.fn(async (url: string, init?: RequestInit) => {
+    if (url === `${BASE}awards/${awardId}/`) {
+      return Response.json({
+        generated_unique_award_id: awardId,
+        category: 'idv',
+        total_obligation: 0,
+      });
+    }
+    expect(url).toBe(`${BASE}idvs/amounts/${awardId}/`);
+    return response(init?.signal);
+  });
+  vi.stubGlobal('fetch', fetch);
+  return fetch;
+}
 
 const fixture = (id: string): Record<string, unknown> =>
   JSON.parse(readFileSync(resolve('tests/fixtures/award-detail', `${id}.json`), 'utf-8'));
@@ -41,7 +71,11 @@ const serveAwards = (records: Record<string, unknown>[]) => {
   vi.stubGlobal(
     'fetch',
     vi.fn(async (url: string) => {
-      const record = byPath.get(new URL(url).pathname);
+      const path = new URL(url).pathname;
+      if (path === `/api/v2/idvs/amounts/${IDV}/` && byPath.has(`/api/v2/awards/${IDV}/`)) {
+        return Response.json({ detail: 'No fixture for IDV amounts' }, { status: 404 });
+      }
+      const record = byPath.get(path);
       if (!record) throw new Error(`Unmocked fetch in get-award-upstream.test: ${url}`);
       return new Response(JSON.stringify(record), { status: 200 });
     }),
@@ -67,6 +101,151 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
+
+describe('IDV order amounts through the real service', () => {
+  const textOf = (result: Awaited<ReturnType<typeof runToolContract>>) =>
+    result.content.map((block) => ('text' in block ? block.text : '')).join('\n');
+
+  it('keeps a contract’s obligation on both surfaces without a side read', async () => {
+    const record = {
+      generated_unique_award_id: CONTRACT,
+      category: 'contract',
+      total_obligation: 123,
+    };
+    const { structured, text } = await run(record);
+    expect(structured).toMatchObject({ total_obligation: 123, category: 'contract' });
+    expect(text).toContain('**Total Obligation:** $123');
+    expect(structured).not.toHaveProperty('idv_amounts');
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the IDV record amount and returns all six order indicators on both surfaces', async () => {
+    const upstream = serveIdvAmounts(() =>
+      Response.json({
+        ...directOrderAmounts,
+        award_id: 188872473,
+        generated_unique_award_id: IDV_WITH_ORDERS,
+        child_award_total_outlay: 0,
+        grandchild_award_total_outlay: null,
+      }),
+    );
+    const result = await runToolContract(getAwardTool, { award_id: IDV_WITH_ORDERS });
+    expect(result.structuredContent).toMatchObject({
+      total_obligation: 0,
+      idv_amounts: directOrderAmounts,
+    });
+    expect(result.structuredContent).not.toHaveProperty('idv_amounts.child_award_total_outlay');
+    const text = textOf(result);
+    expect(text).toContain('**Total Obligation:** $0');
+    for (const line of [
+      '**Child Awards:** 3',
+      '**Child Award Obligations:** $77,214,630.37',
+      '**Child Award Base + All Options:** $106,655,288.47',
+      '**Child IDVs:** 0',
+      '**Grandchild Awards:** 0',
+      '**Grandchild Award Obligations:** $0',
+    ])
+      expect(text).toContain(line);
+    expect(upstream).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps obligations distinct when child IDVs have orders of their own', async () => {
+    const amounts = {
+      child_award_count: 25,
+      child_award_total_obligation: 363_410.59,
+      child_award_base_and_all_options_value: 297_285.59,
+      child_idv_count: 2,
+      grandchild_award_count: 29,
+      grandchild_award_total_obligation: 13_477.82,
+    };
+    serveIdvAmounts(() => Response.json(amounts), IDV_WITH_GRANDCHILDREN);
+    const result = await runToolContract(getAwardTool, { award_id: IDV_WITH_GRANDCHILDREN });
+    expect(result.structuredContent).toMatchObject({ idv_amounts: amounts });
+    expect(textOf(result)).toContain('**Child Award Obligations:** $363,410.59');
+    expect(textOf(result)).toContain('**Grandchild Awards:** 29');
+    expect(textOf(result)).toContain('**Grandchild Award Obligations:** $13,477.82');
+  });
+
+  it.each([
+    {
+      status: 404,
+      body: { detail: 'IDV amounts unavailable' },
+      reason: 'upstream_error',
+      retryable: false,
+    },
+    {
+      status: 503,
+      body: { detail: 'Temporarily unavailable' },
+      reason: 'api_unavailable',
+      retryable: true,
+    },
+    { status: 200, body: { child_award_count: 0 }, reason: 'api_unavailable', retryable: false },
+  ])(
+    'returns the award with the $status side-read failure disclosed',
+    async ({ status, body, reason, retryable }) => {
+      const upstream = serveIdvAmounts(() => Response.json(body, { status }));
+      const result = await runToolContract(getAwardTool, { award_id: IDV_WITH_ORDERS });
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        total_obligation: 0,
+        unavailable_sections: [{ section: 'idv_amounts', reason, retryable }],
+      });
+      expect(result.structuredContent).not.toHaveProperty('idv_amounts');
+      expect(textOf(result)).toContain('**Unavailable sections:**');
+      expect(markdownText(textOf(result))).toContain(`idv_amounts: ${reason}`);
+      expect(upstream).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it('cuts the pending side read at its deadline and returns the award', async () => {
+    vi.useFakeTimers();
+    const upstream = serveIdvAmounts(
+      (signal) =>
+        new Promise((_, reject) => {
+          signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+        }),
+    );
+    const running = runToolContract(getAwardTool, { award_id: IDV_WITH_ORDERS });
+    await vi.advanceTimersByTimeAsync(5_000);
+    const result = await running;
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({
+      total_obligation: 0,
+      unavailable_sections: [{ section: 'idv_amounts', reason: 'api_timeout', retryable: true }],
+    });
+    expect(markdownText(textOf(result))).toContain('idv_amounts: api_timeout');
+    expect(upstream).toHaveBeenCalledTimes(2);
+    expect(upstream.mock.calls[1]?.[1]?.signal?.aborted).toBe(true);
+  });
+
+  it('propagates caller cancellation while the side read is in flight', async () => {
+    const caller = new AbortController();
+    const started = Promise.withResolvers<void>();
+    serveIdvAmounts(
+      (signal) =>
+        new Promise((_, reject) => {
+          signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+          started.resolve();
+        }),
+    );
+    const running = runToolContract(
+      getAwardTool,
+      { award_id: IDV_WITH_ORDERS },
+      {
+        context: { signal: caller.signal },
+      },
+    );
+    await started.promise;
+    caller.abort();
+    const result = await running;
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.RequestCancelled },
+    });
+    expect(result.structuredContent).not.toHaveProperty('unavailable_sections');
+  });
 });
 
 describe('award child records through the real service', () => {

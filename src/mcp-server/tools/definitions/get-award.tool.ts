@@ -6,9 +6,16 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
+import { IdvAmountsSchema } from '@/services/usaspending/idv-amounts.js';
 import type { RawAwardDetail } from '@/services/usaspending/types.js';
 import { getUSASpendingService } from '@/services/usaspending/usaspending-service.js';
 import { formatCurrency } from './formatting.js';
+import {
+  renderUnavailableSections,
+  settleSection,
+  type UnavailableSection,
+  unavailableSectionSchema,
+} from './unavailable-sections.js';
 
 type Present<T> = { [K in keyof T]?: Exclude<T[K], null | undefined> };
 
@@ -95,7 +102,7 @@ function reported(
 export const getAwardTool = tool('usaspending_get_award', {
   title: 'Get Award Details',
   description:
-    'Fetch full details of a federal award by its generated unique award ID. Returns contract or assistance award data including recipient identity (UEI, parent organization, business categories, executive compensation), the awarding and funding agency hierarchy with each office, period of performance, place of performance with its county code, Assistance Listings with the obligation under each, loan face value and subsidy cost for loans, cost share (non_federal_funding, total_funding) and the funding opportunity for assistance awards that report them, funding account linkages (account_obligations_by_defc), parent IDV information, and subaward count and total. For contracts and IDVs it also returns competition (extent competed, solicitation procedure, set-aside, the authority for not competing, the fair-opportunity status of an order under a multiple-award IDV, offers received) and contract_pricing. Use generated_internal_id values from usaspending_search_awards as input. Recipient and parent recipient hashes can be passed to usaspending_get_recipient; NAICS codes can be used in usaspending_search_awards filters, Assistance Listing numbers in its assistance_listings filter, and the place of performance county_code with state_code in its location_filter. For IDV-category awards (category="idv"), use usaspending_get_idv_awards to list the child contracts and task/delivery orders placed under them.',
+    'Fetch full details of a federal award by its generated unique award ID. Returns contract or assistance award data including recipient identity (UEI, parent organization, business categories, executive compensation), the awarding and funding agency hierarchy with each office, period of performance, place of performance with its county code, Assistance Listings with the obligation under each, loan face value and subsidy cost for loans, cost share (non_federal_funding, total_funding) and the funding opportunity for assistance awards that report them, funding account linkages (account_obligations_by_defc), parent IDV information, and subaward count and total. For contracts and IDVs it also returns competition (extent competed, solicitation procedure, set-aside, the authority for not competing, the fair-opportunity status of an order under a multiple-award IDV, offers received) and contract_pricing. Use generated_internal_id values from usaspending_search_awards as input. Recipient and parent recipient hashes can be passed to usaspending_get_recipient; NAICS codes can be used in usaspending_search_awards filters, Assistance Listing numbers in its assistance_listings filter, and the place of performance county_code with state_code in its location_filter. On IDVs, total_obligation covers the IDV record and idv_amounts summarizes the child and grandchild awards. Use usaspending_get_idv_awards to list them.',
   annotations: { readOnlyHint: true, openWorldHint: false, idempotentHint: true },
 
   input: z.object({
@@ -118,7 +125,15 @@ export const getAwardTool = tool('usaspending_get_award', {
       .optional()
       .describe('Award category: contract, idv, grant, loans, direct payment, insurance, or other'),
     description: z.string().optional().describe('Award description'),
-    total_obligation: z.number().optional().describe('Total obligation amount in USD'),
+    total_obligation: z
+      .number()
+      .optional()
+      .describe(
+        'Total obligation in USD on this award record. For IDVs, order obligations are reported separately in idv_amounts.',
+      ),
+    idv_amounts: IdvAmountsSchema.optional().describe(
+      'Order amounts and counts for IDV awards. Child awards are direct orders; grandchild awards are orders placed under child IDVs. Absent when the side read fails (see unavailable_sections).',
+    ),
     total_outlays: z.number().optional().describe('Total outlay amount in USD'),
     total_account_obligation: z
       .number()
@@ -428,6 +443,17 @@ export const getAwardTool = tool('usaspending_get_award', {
       ),
   }),
 
+  enrichment: {
+    unavailable_sections: z
+      .array(unavailableSectionSchema(['idv_amounts'], 'The IDV order amounts failed to load'))
+      .optional()
+      .describe('A side read failed; the award record was still returned.'),
+  },
+
+  enrichmentTrailer: {
+    unavailable_sections: { render: renderUnavailableSections },
+  },
+
   errors: [
     {
       reason: 'award_not_found',
@@ -458,11 +484,22 @@ export const getAwardTool = tool('usaspending_get_award', {
   async handler(input, ctx) {
     ctx.log.info('usaspending_get_award', { award_id: input.award_id });
     const svc = getUSASpendingService();
+    const startedAt = Date.now();
     const r = await svc.getAward(input.award_id, ctx);
 
     if (!r || (!r.generated_unique_award_id && !r.piid && !r.fain)) {
       throw ctx.fail('award_not_found', `Award not found: ${input.award_id}`);
     }
+
+    const unavailable: UnavailableSection<'idv_amounts'>[] = [];
+    const [idvLeg] =
+      r.category === 'idv'
+        ? await Promise.allSettled([
+            svc.getIdvAmounts(r.generated_unique_award_id || input.award_id, ctx, startedAt),
+          ])
+        : [];
+    const idvAmounts = idvLeg && settleSection(ctx, 'idv_amounts', idvLeg, unavailable);
+    if (unavailable.length) ctx.enrich({ unavailable_sections: unavailable });
 
     const contractData = r.latest_transaction_contract_data;
     const pop = r.place_of_performance;
@@ -587,6 +624,7 @@ export const getAwardTool = tool('usaspending_get_award', {
       ...(r.category ? { category: r.category } : {}),
       ...(r.description ? { description: r.description } : {}),
       ...(typeof r.total_obligation === 'number' ? { total_obligation: r.total_obligation } : {}),
+      ...(idvAmounts ? { idv_amounts: idvAmounts } : {}),
       ...(typeof r.total_outlay === 'number' ? { total_outlays: r.total_outlay } : {}),
       ...(typeof r.total_account_obligation === 'number'
         ? { total_account_obligation: r.total_account_obligation }
@@ -693,6 +731,17 @@ export const getAwardTool = tool('usaspending_get_award', {
       lines.push(`**Non-Federal Funding:** ${formatCurrency(result.non_federal_funding)}`);
     if (typeof result.total_funding === 'number')
       lines.push(`**Total Funding:** ${formatCurrency(result.total_funding)}`);
+    if (result.idv_amounts) {
+      const amounts = result.idv_amounts;
+      lines.push(
+        `**Child Awards:** ${amounts.child_award_count.toLocaleString()}`,
+        `**Child Award Obligations:** ${formatCurrency(amounts.child_award_total_obligation)}`,
+        `**Child Award Base + All Options:** ${formatCurrency(amounts.child_award_base_and_all_options_value)}`,
+        `**Child IDVs:** ${amounts.child_idv_count.toLocaleString()}`,
+        `**Grandchild Awards:** ${amounts.grandchild_award_count.toLocaleString()}`,
+        `**Grandchild Award Obligations:** ${formatCurrency(amounts.grandchild_award_total_obligation)}`,
+      );
+    }
     if (result.date_signed)
       lines.push(`**Date Signed:** ${escapeMarkdownInline(result.date_signed)}`);
 

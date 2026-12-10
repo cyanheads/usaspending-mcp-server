@@ -20,6 +20,7 @@ import {
   withRetry,
 } from '@cyanheads/mcp-ts-core/utils';
 import type { ServerConfig } from '@/config/server-config.js';
+import { IdvAmountsSchema } from './idv-amounts.js';
 import type {
   DisasterBreakdownRequest,
   RawAgencyAutocomplete,
@@ -93,6 +94,9 @@ const RECIPIENT_CHILDREN_WAIT_MS = 5_000;
 
 /** Cap for the supplemental agency-year overview within the original request budget. */
 const AGENCY_DEF_CODES_WAIT_MS = 3_000;
+
+/** Cap the IDV amounts side read within the original award detail request budget. */
+const IDV_AMOUNTS_WAIT_MS = 5_000;
 
 const AgencyDefCodesSchema = z.object({
   fiscal_year: z.number().int(),
@@ -288,6 +292,31 @@ const AwardCountResponseSchema = z.object({
 
 /** Award matches per award-type group, as {@link USASpendingService.countAwards} returns them. */
 export type AwardCounts = z.infer<typeof AwardCountResponseSchema>['results'];
+
+const SubawardSearchResponseSchema = z.object({
+  results: z.array(
+    z.object({
+      'Sub-Award ID': z.string().nullish(),
+      'Sub-Awardee Name': z.string().nullish(),
+      'Sub-Award Amount': z.number().nullish(),
+      'Sub-Award Date': z.string().nullish(),
+      'Prime Award ID': z.string().nullish(),
+      'Prime Recipient Name': z.string().nullish(),
+      'Awarding Agency': z.string().nullish(),
+      prime_award_generated_internal_id: z.string().nullish(),
+    }),
+  ),
+  page_metadata: z.object({ page: z.number().int().positive(), hasNext: z.boolean() }),
+  messages: z.array(z.string()).optional(),
+});
+
+const SubawardCountSchema = z.number().int().nonnegative();
+const SubawardCountResponseSchema = z.object({
+  results: z.record(z.string(), z.unknown()),
+});
+
+/** Buckets reported by the award count endpoint at the subaward spending level. */
+export type SubawardCountBucket = 'subcontracts' | 'subgrants';
 
 export class USASpendingService {
   private readonly baseUrl: string;
@@ -544,6 +573,58 @@ export class USASpendingService {
     return this.post('search/spending_by_award/', params, ctx);
   }
 
+  /** Search across primes in subaward mode. Provider keyset cursors identify primes and are discarded. */
+  async searchSubawards(
+    params: {
+      filters: Record<string, unknown>;
+      fields: string[];
+      sort: string;
+      order: string;
+      limit: number;
+      page: number;
+    },
+    ctx: Context,
+  ) {
+    const path = 'search/spending_by_award/';
+    const raw = await this.post<unknown>(path, { ...params, spending_level: 'subawards' }, ctx);
+    const parsed = SubawardSearchResponseSchema.safeParse(raw);
+    if (!parsed.success) {
+      throw serviceUnavailable('USAspending returned a subaward page in an unexpected shape.', {
+        operation: `POST ${path}`,
+        ...upstreamFailure('api_unavailable'),
+      });
+    }
+    return parsed.data;
+  }
+
+  /** Count one subaward class with the search's own filters. This side read never retries. */
+  async countSubawards(
+    filters: Record<string, unknown>,
+    bucket: SubawardCountBucket,
+    ctx: Context,
+    deadlineAt: number,
+    cut: AbortSignal,
+  ): Promise<number> {
+    const path = 'search/spending_by_award_count/';
+    const raw = await this.post<unknown>(
+      path,
+      { filters, spending_level: 'subawards' },
+      ctx,
+      deadlineAt,
+      0,
+      cut,
+    );
+    const envelope = SubawardCountResponseSchema.safeParse(raw);
+    const parsed = SubawardCountSchema.safeParse(envelope.data?.results[bucket]);
+    if (!parsed.success) {
+      throw serviceUnavailable(`USAspending did not return a valid ${bucket} count.`, {
+        operation: `POST ${path}`,
+        ...upstreamFailure('api_unavailable'),
+      });
+    }
+    return parsed.data;
+  }
+
   /**
    * Counts the awards matching `filters` in each award-type group. A side read
    * beside a search: one attempt, never retried, aborted at `deadlineAt` (epoch
@@ -578,6 +659,30 @@ export class USASpendingService {
   async getAward(awardId: string, ctx: Context): Promise<RawAwardDetail | undefined> {
     ctx.log.debug('getAward', { awardId });
     return await this.getEntity<RawAwardDetail>(`awards/${encodeURIComponent(awardId)}/`, ctx);
+  }
+
+  /**
+   * Loads the award totals under an IDV in one attempt, inside the budget that started
+   * with the award-detail read. A rejected or malformed response is a partial-read failure.
+   */
+  async getIdvAmounts(awardId: string, ctx: Context, startedAt: number) {
+    ctx.log.debug('getIdvAmounts', { awardId });
+    const path = `idvs/amounts/${encodeURIComponent(awardId)}/`;
+    const raw = await this.get<unknown>(
+      path,
+      ctx,
+      undefined,
+      Math.min(startedAt + this.retryBudgetMs, Date.now() + IDV_AMOUNTS_WAIT_MS),
+      0,
+    );
+    const parsed = IdvAmountsSchema.safeParse(raw);
+    if (!parsed.success) {
+      throw serviceUnavailable('USAspending returned IDV order amounts in an unexpected shape.', {
+        ...upstreamFailure('api_unavailable', false),
+        operation: `GET ${path}`,
+      });
+    }
+    return parsed.data;
   }
 
   getAwardTransactions(

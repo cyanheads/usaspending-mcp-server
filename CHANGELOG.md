@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.7.5](changelog/0.7.x/0.7.5.md) — 2026-12-10
+
+Search subawards across prime awards, filter spending by district, account, or recipient, and see order totals on IDVs.
+
 ## [0.7.4](changelog/0.7.x/0.7.4.md) — 2026-11-25
 
 Award search filters by extent competed, set-aside, and contract pricing codes and reports matches in every award-type group. Award detail adds executive compensation, offices, and assistance cost share. Funding agency names resolve against the funding directory.

@@ -4,7 +4,7 @@ description: Use with usaspending_* tools to trace federal awards through recipi
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.4"
+  version: "1.5"
 ---
 
 ## Scope
@@ -39,7 +39,9 @@ Resolve the organization with usaspending_search_recipients and inspect its prof
 
 Recipient search amounts are precomputed trailing-12-month obligations and can differ from the profile's live totals. The profile covers every award type and defaults to the trailing 12 months; select a fiscal year for annual comparisons or all fiscal years for USAspending's available recipient history.
 
-Use usaspending_search_awards to discover individual awards by recipient name; each row's `recipient_id` opens usaspending_get_recipient, so inspect the identity there. Name matching is partial and cannot substitute for the analytics tools' exact recipient hash when reconciling an entity's totals.
+Use usaspending_search_awards to discover prime awards by recipient name. Check the identity using a row's `recipient_id`. The analytics tools also accept `filters.recipient_name`. A partial name can include several entities. For exact prime-award totals, use the returned recipient hash and select the relevant award types. If the profile times out, carry the hash directly into usaspending_spending_over_time with `group: "fiscal_year"`.
+
+For subcontracts or subgrants the organization received, use award search with `subawards: true` and its recipient name. The subawardee and prime recipient can differ. Follow `prime_award_generated_internal_id` to inspect the prime, and keep the subaward number as text, including leading zeros. Page by number. A prime ID can repeat across subawards with the same sort value, making the provider's cursor unreliable.
 
 A recipient can have several parents; the profile's `parents` lists each. A `-P` parent lists its child recipients, but that list is a best-effort second request: when `unavailable_sections` names `children`, the profile stands and the child list is unknown, not empty.
 
@@ -47,11 +49,15 @@ A recipient can have several parents; the profile's `parents` lists each. A `-P`
 
 Open the award, then use usaspending_get_award_federal_accounts and carry each returned account code into usaspending_get_federal_account. Use usaspending_get_federal_account_breakdown to inspect program activity or object class for the same fiscal year. Account search defaults to the latest submission year, detail to the current fiscal year, and breakdown to all available periods: select one year across the chain. Even within one year, account search and detail budget totals use different upstream calculations and need not match.
 
-Keep the award's funding contribution separate from the account's full budget.
+For the reverse lookup, pass a returned account code in `federal_accounts` on award search or in analytics filters. One award can draw from several accounts. Use its funding breakdown to attribute dollars to a particular account.
+
+For an IDV, read `idv_amounts` on the award detail to distinguish the IDV record's own obligation from the amounts obligated on orders placed under it. Direct and grandchild orders are reported separately. When `unavailable_sections` names the rollup, its amount is unknown.
 
 ### Compare places and periods
 
 Choose recipient location or place of performance according to the question, and retain that distinction in the conclusion. Reuse the same award types and date range across geography, category, and time-series calls. Fiscal month 1 is October.
+
+For a district-level comparison, carry the four-digit district code from the location lookup into the chosen location filter's `district` field. This selects records using current district boundaries. Geography's `shape_codes` selects which rows to show in a geographic breakdown.
 
 For a named area absent from a ranked geography result, resolve its code and select it with usaspending_spending_by_geography rather than inferring zero spending. Returned county `shape_code` values can also be carried directly into award search's county location filter; award search normalizes the five-digit FIPS code and infers its state. Scope any of these tools to a place with `filters.place_of_performance_location` (award search also takes the flat `location_filter`) or to where the recipient is based with `filters.recipient_location`; they answer different questions. Resolve a state, county, or congressional district name to its code with usaspending_autocomplete_filters `type: "location"`. Cities, ZIP codes, and countries are not covered there, so resolve those outside this server.
 

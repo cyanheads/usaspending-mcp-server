@@ -1,6 +1,6 @@
 # usaspending-mcp-server - Directory Structure
 
-Generated on: 2026-11-26 01:52:46
+Generated on: 2026-12-10 09:39:04
 
 ```text
 usaspending-mcp-server/
@@ -153,6 +153,7 @@ usaspending-mcp-server/
 │   │       └── definitions/
 │   │           ├── agency-filters.ts
 │   │           ├── autocomplete-filters.tool.ts
+│   │           ├── award-scope-filters.ts
 │   │           ├── count-limit.ts
 │   │           ├── dates.ts
 │   │           ├── disaster-spending.tool.ts
@@ -178,9 +179,11 @@ usaspending-mcp-server/
 │   │           ├── spending-by-category.tool.ts
 │   │           ├── spending-by-geography.tool.ts
 │   │           ├── spending-over-time.tool.ts
+│   │           ├── subaward-search.ts
 │   │           └── unavailable-sections.ts
 │   ├── services/
 │   │   └── usaspending/
+│   │       ├── idv-amounts.ts
 │   │       ├── types.ts
 │   │       └── usaspending-service.ts
 │   └── index.ts
@@ -239,6 +242,7 @@ usaspending-mcp-server/
 │   │   ├── search-awards.tool.test.ts
 │   │   ├── search-federal-accounts.tool.test.ts
 │   │   ├── search-recipients.tool.test.ts
+│   │   ├── search-subawards.test.ts
 │   │   ├── spending-by-category.tool.test.ts
 │   │   ├── spending-by-geography.tool.test.ts
 │   │   ├── spending-code-filters.test.ts

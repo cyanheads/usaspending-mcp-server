@@ -239,10 +239,21 @@ describe('getRecipientTool', () => {
       expect(getRecipientTool.description).not.toContain('fiscal year and award type');
     });
 
+    it('directs profile timeouts to annual obligations with explicit award types', async () => {
+      mockGetRecipient.mockRejectedValueOnce(
+        new McpError(JsonRpcErrorCode.Timeout, 'Request timed out', { reason: 'api_timeout' }),
+      );
+      const response = await runToolContract(getRecipientTool, { recipient_id: 'abc123-P' });
+      expect(response.isError).toBe(true);
+      expect(textOf(response)).toContain('usaspending_spending_over_time');
+      expect(textOf(response)).toContain('filters.recipient_id');
+      expect(textOf(response)).toContain('award_type_codes');
+    });
+
     it('no longer tells a timed-out caller to narrow with fiscal_year', () => {
       const timeout = getRecipientTool.errors?.find((e) => e.reason === 'api_timeout');
       expect(timeout).toBeDefined();
-      expect(timeout?.recovery).not.toContain('fiscal_year');
+      expect(timeout?.recovery).not.toMatch(/narrow.*fiscal_year/i);
     });
   });
 

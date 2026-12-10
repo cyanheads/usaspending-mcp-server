@@ -239,7 +239,8 @@ export const getRecipientTool = tool('usaspending_get_recipient', {
       when: 'USAspending.gov did not respond before the request deadline elapsed.',
       retryable: true,
       thrownBy: 'service',
-      recovery: 'Retry the request after a few seconds; USAspending was slow to build the profile.',
+      recovery:
+        'Large profiles can time out repeatedly. For annual obligations, use usaspending_spending_over_time with group="fiscal_year" and filters.recipient_id. Set filters.award_type_codes to include the award types you need. The default covers contracts.',
     },
   ],
 

@@ -124,9 +124,13 @@ export async function readSubawardPage(
     let total = countResult ? settleSection(ctx, 'total', countResult, unavailable) : undefined;
     const { results, page_metadata: page } = data;
     const rowsSeen = (page.page - 1) * params.limit + results.length;
+    // The upstream next-page flag can under-report on full pages. A short final
+    // page still bounds the number of matches, including an empty page past the end.
+    const shortFinalPage = !page.hasNext && results.length < params.limit;
     if (
       total !== undefined &&
       ((results.length > 0 && total < rowsSeen) ||
+        (shortFinalPage && total > rowsSeen) ||
         (page.hasNext && total <= page.page * params.limit))
     ) {
       unavailable.push({

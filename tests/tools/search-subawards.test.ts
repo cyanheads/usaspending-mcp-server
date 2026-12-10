@@ -158,9 +158,9 @@ describe('cross-prime award search', () => {
     [['09'], 'subgrants'],
     [['02', '06', '07', '09', 'F010'], 'subgrants'],
   ] as const)('counts codes %j in the %s bucket', async (codes, bucket) => {
-    answer(search, { results: [primary], page_metadata: { page: 1, hasNext: false } });
+    answer(search, { results: [primary], page_metadata: { page: 1, hasNext: true } });
     answer(count, { results: { subcontracts: 200, subgrants: 300 } });
-    const result = await run({ subawards: true, filters: { award_type_codes: codes } });
+    const result = await run({ subawards: true, limit: 1, filters: { award_type_codes: codes } });
 
     expect(await requestBody(count)).toEqual({
       spending_level: 'subawards',
@@ -437,6 +437,23 @@ describe('cross-prime award search', () => {
     expect(result.structuredContent).not.toHaveProperty('totalCount');
     expect(result.structuredContent).toMatchObject({
       page_metadata: { has_next: true },
+      unavailable_sections: [{ section: 'total', reason: 'api_unavailable', retryable: true }],
+    });
+    expect(textOf(result)).toContain('conflicts with the search page');
+  });
+
+  it.each([0, 1])('omits an overstated total on a final page with %i rows', async (shown) => {
+    answer(search, {
+      results: shown === 0 ? [] : [primary],
+      page_metadata: { page: 2, hasNext: false },
+    });
+    answer(count, { results: { subcontracts: 8 } });
+    const result = await run({ subawards: true, page: 2, limit: 3 });
+
+    expect(outputOf(result).page_metadata).toEqual({ page: 2, limit: 3, has_next: false });
+    expect(result.structuredContent).not.toHaveProperty('totalCount');
+    expect(result.structuredContent).not.toHaveProperty('truncated');
+    expect(result.structuredContent).toMatchObject({
       unavailable_sections: [{ section: 'total', reason: 'api_unavailable', retryable: true }],
     });
     expect(textOf(result)).toContain('conflicts with the search page');

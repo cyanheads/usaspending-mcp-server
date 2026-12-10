@@ -104,6 +104,52 @@ describe('Behavior the location filters leave unchanged', () => {
 
 describe('Analytics tools send, echo, and name the location filters (#109)', () => {
   it.each(ANALYTICS)(
+    '$name: sends short and combined districts as current districts and discloses empty results',
+    async ({ endpoint, empty, run }: AnalyticsCase) => {
+      answer(endpoint, empty);
+      const result = await run({
+        filters: {
+          place_of_performance_location: { district: '5307', city: 'Seattle' },
+          recipient_location: { country: 'PRI', district: '98' },
+        },
+      });
+
+      expect(result.isError).toBeFalsy();
+      expect(await sentFilters()).toMatchObject({
+        place_of_performance_locations: [
+          { country: 'USA', state: 'WA', district_current: '07', city: 'Seattle' },
+        ],
+        recipient_locations: [{ country: 'USA', state: 'PR', district_current: '98' }],
+      });
+      expect(result.structuredContent).toMatchObject({
+        applied_location: 'country=USA, state=WA, district_current=07, city=Seattle',
+        applied_recipient_location: 'country=USA, state=PR, district_current=98',
+        notice: expect.stringContaining('district_current=98'),
+      });
+      expect(textOf(result)).toContain('district_current=98');
+    },
+  );
+
+  it.each([
+    { district: '07' },
+    { district: '5307', state: 'OR' },
+    { district: '5307', county: '033' },
+    { district: '99', country: 'CAN', state: 'ON' },
+    { district: '00', state: 'AE' },
+    { district: '9907' },
+  ])('rejects an incompatible district location %o before fetching', async (location) => {
+    const result = await ANALYTICS[0].run({ filters: { recipient_location: location } });
+    expect(http.calls).toHaveLength(0);
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        message: expect.stringContaining('filters.recipient_location.district'),
+        data: { reason: 'invalid_location', recovery: { hint: expect.any(String) } },
+      },
+    });
+    expect(textOf(result)).toContain('invalid_location');
+  });
+
+  it.each(ANALYTICS)(
     '$name: sends each key normalized as a one-element upstream list, echoed on both surfaces',
     async ({ endpoint, row, run }: AnalyticsCase) => {
       answer(endpoint, row);

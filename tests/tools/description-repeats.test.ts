@@ -138,6 +138,8 @@ describe('usaspending_search_awards points each nested twin at its top-level fie
     assistance_listings: 'assistance_listings',
     psc_codes: 'psc_codes',
     def_codes: 'def_codes',
+    federal_accounts: 'federal_accounts',
+    recipient_types: 'recipient_types',
     extent_competed_type_codes: 'extent_competed_type_codes',
     set_aside_type_codes: 'set_aside_type_codes',
     contract_pricing_type_codes: 'contract_pricing_type_codes',

@@ -334,11 +334,11 @@ const UNDECLARED = [
       accepted: 'keywords',
     },
     {
-      label: `${tool.name} filters.recipient_name`,
-      run: () => tool.run({ filters: { recipient_name: 'Boeing' } }),
-      path: 'filters.recipient_name',
+      label: `${tool.name} filters.recipient`,
+      run: () => tool.run({ filters: { recipient: 'Boeing' } }),
+      path: 'filters.recipient',
       object: 'filters',
-      accepted: 'recipient_id',
+      accepted: 'recipient_name',
     },
     {
       label: `${tool.name} filters.recipient_location.zip`,

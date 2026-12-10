@@ -633,6 +633,20 @@ for (const { definition, args } of analytics) {
     expect(JSON.stringify(result.content)).toContain('usaspending_search_recipients');
     expect(http.calls).toHaveLength(0);
   });
+  it.each(['p', 'c', 'r'])(`${definition.name} canonicalizes recipient level %s`, async (level) => {
+    const canonical = `abcdef12-1234-0000-0000-abcdef123456-${level.toUpperCase()}`;
+    const response = await runToolContract(definition, {
+      ...args,
+      filters: { recipient_id: `ABCDEF12-1234-0000-0000-ABCDEF123456-${level}` },
+    });
+    expect(response.isError).toBeFalsy();
+    expect(await http.calls[0]!.request.clone().json()).toMatchObject({
+      filters: { recipient_id: canonical },
+    });
+    expect(response.structuredContent).toMatchObject({ applied_recipient_id: canonical });
+    expect(renderedText(response)).toContain(canonical);
+    expect(renderedText(response).includes(PARENT_SCOPE)).toBe(level === 'p');
+  });
   it(`${definition.name} sends normalized effective filters and echoes an empty result`, async () => {
     const result = await runToolContract(definition, {
       ...args,

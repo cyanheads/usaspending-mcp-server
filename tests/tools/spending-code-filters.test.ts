@@ -105,6 +105,195 @@ afterEach(() => {
   http.restore();
 });
 
+describe('Federal account and recipient type filters', () => {
+  it('award search validates only the effective lists and carries them to search and count', async () => {
+    answerSearch([]);
+    const result = await runSearch({
+      federal_accounts: ['unusable'],
+      recipient_types: ['Small Business'],
+      filters: {
+        federal_accounts: ['014-1125', '075-0512'],
+        recipient_types: ['category_business', 'nonprofit'],
+      },
+    });
+    expect(result.isError).toBeFalsy();
+    expect(http.calls.map(({ request }) => request.url)).toEqual(
+      expect.arrayContaining([SEARCH_ENDPOINT, `${BASE}search/spending_by_award_count/`]),
+    );
+    for (const index of http.calls.keys()) {
+      expect(await sentFilters(index)).toMatchObject({
+        treasury_account_components: [
+          { aid: '014', main: '1125' },
+          { aid: '075', main: '0512' },
+        ],
+        recipient_type_names: ['category_business', 'nonprofit'],
+      });
+    }
+    expect(result.structuredContent).toMatchObject({
+      applied_federal_accounts: '014-1125, 075-0512',
+      applied_recipient_types: 'category_business, nonprofit',
+      notice: expect.stringContaining('federal_accounts=014-1125,075-0512'),
+    });
+    expect(markdownText(textOf(result))).toContain('recipient_types=category_business,nonprofit');
+  });
+
+  it('award search falls back to flat values when nested lists are empty', async () => {
+    answerSearch();
+    const result = await runSearch({
+      federal_accounts: ['014-1125'],
+      recipient_types: ['educational_institution'],
+      filters: { federal_accounts: [], recipient_types: [] },
+    });
+    expect(result.isError).toBeFalsy();
+    expect(await sentFilters()).toMatchObject({
+      treasury_account_components: [{ aid: '014', main: '1125' }],
+      recipient_type_names: ['educational_institution'],
+    });
+  });
+
+  it('award search ignores a conflicting flat district when the nested district is set', async () => {
+    answerSearch([{ 'Award ID': 'A1' }]);
+    const result = await runSearch({
+      location_filter: { district: '5307', state: 'OR' },
+      filters: {
+        place_of_performance_location: { state: '53', district: '00' },
+        recipient_location: { district: '5399' },
+      },
+    });
+    expect(result.isError).toBeFalsy();
+    expect(await sentFilters()).toMatchObject({
+      place_of_performance_locations: [{ country: 'USA', state: 'WA', district_current: '00' }],
+      recipient_locations: [{ country: 'USA', state: 'WA', district_current: '99' }],
+    });
+    expect(result.structuredContent).toMatchObject({
+      applied_location: 'country=USA, state=WA, district_current=00',
+      applied_recipient_location: 'country=USA, state=WA, district_current=99',
+    });
+    expect(markdownText(textOf(result))).toContain('district_current=99');
+  });
+
+  it('keeps the applied scope on a past-end award page at the applied cap', async () => {
+    answer(SEARCH_ENDPOINT, { results: [], page_metadata: { page: 2, hasNext: false } });
+    answer(`${BASE}search/spending_by_award_count/`, {
+      results: { contracts: 1, grants: 0, idvs: 0, direct_payments: 0, loans: 0, other: 0 },
+    });
+    const result = await runSearch({ federal_accounts: ['014-1125'], page: 2, limit: 110 });
+    expect(result.isError).toBeFalsy();
+    expect(await http.calls[0]!.request.json()).toMatchObject({
+      page: 2,
+      limit: 100,
+      filters: { treasury_account_components: [{ aid: '014', main: '1125' }] },
+    });
+    expect(result.structuredContent).toMatchObject({
+      results: [],
+      applied_federal_accounts: '014-1125',
+      page_metadata: { total: 1, page: 2, limit: 100, has_next: false },
+    });
+    expect(markdownText(textOf(result))).toContain('Page 2');
+    expect(markdownText(textOf(result))).toContain('014-1125');
+  });
+
+  it.each([
+    { filters: { federal_accounts: ['14-1125'] }, reason: 'invalid_federal_account' },
+    { filters: { recipient_types: ['Small Business'] }, reason: 'invalid_recipient_type' },
+  ])('rejects malformed active input as $reason before fetching', async ({ filters, reason }) => {
+    const result = await runSearch({ filters });
+    expect(http.calls).toHaveLength(0);
+    expect(result.structuredContent).toMatchObject({
+      error: { data: { reason, recovery: { hint: expect.any(String) } } },
+    });
+    expect(textOf(result)).toContain(reason);
+  });
+
+  it.each(ANALYTICS)(
+    '$name: sends and echoes both filter lists',
+    async ({ endpoint, empty, run }: AnalyticsCase) => {
+      answer(endpoint, empty);
+      const result = await run({
+        filters: {
+          federal_accounts: ['999-9999'],
+          recipient_types: [
+            'small_disadvantaged_business',
+            'self_certified_small_disadvanted_business',
+          ],
+        },
+      });
+      expect(result.isError).toBeFalsy();
+      expect(await sentFilters()).toMatchObject({
+        treasury_account_components: [{ aid: '999', main: '9999' }],
+        recipient_type_names: [
+          'small_disadvantaged_business',
+          'self_certified_small_disadvanted_business',
+        ],
+      });
+      expect(result.structuredContent).toMatchObject({
+        applied_federal_accounts: '999-9999',
+        applied_recipient_types:
+          'small_disadvantaged_business, self_certified_small_disadvanted_business',
+        notice: expect.stringContaining('federal_accounts=999-9999'),
+      });
+      expect(markdownText(textOf(result))).toContain('federal_accounts=999-9999');
+    },
+  );
+});
+
+describe('Analytics recipient names', () => {
+  const recipientId = '22d282c6-4508-7d30-97f1-7401ea73b12a-P';
+
+  it.each(ANALYTICS)(
+    '$name: sends recipient name and exact ID together',
+    async ({ endpoint, empty, run }: AnalyticsCase) => {
+      answer(endpoint, empty);
+      const result = await run({
+        filters: { recipient_name: 'Boeing', recipient_id: recipientId },
+      });
+      expect(result.isError).toBeFalsy();
+      expect(await sentFilters()).toMatchObject({
+        recipient_id: recipientId,
+        recipient_search_text: ['Boeing'],
+      });
+      expect(result.structuredContent).toMatchObject({
+        applied_recipient_name: 'Boeing',
+        applied_recipient_id: recipientId,
+        notice: expect.stringContaining('recipient_name="Boeing"'),
+      });
+      expect(markdownText(textOf(result))).toContain('USAspending attributes to that parent');
+    },
+  );
+
+  it('time-series subawards preserve an explicit zero and leave an absent measure unknown', async () => {
+    answer(ANALYTICS[2].endpoint, {
+      results: [
+        { time_period: { fiscal_year: '2024' }, aggregated_amount: 0 },
+        { time_period: { fiscal_year: '2025' } },
+      ],
+    });
+    const result = await ANALYTICS[2].run({
+      subawards: true,
+      filters: { recipient_name: 'Boeing' },
+    });
+    expect(result.isError).toBeFalsy();
+    expect(await http.calls[0]!.request.json()).toMatchObject({
+      subawards: true,
+      filters: { recipient_search_text: ['Boeing'] },
+    });
+    expect(result.structuredContent).toMatchObject({
+      applied_recipient_name: 'Boeing',
+      results: [
+        { time_period: { fiscal_year: '2024' }, aggregated_amount: 0 },
+        { time_period: { fiscal_year: '2025' } },
+      ],
+    });
+    expect((result.structuredContent as { results: unknown[] }).results[1]).not.toHaveProperty(
+      'aggregated_amount',
+    );
+    const text = markdownText(textOf(result));
+    expect(text).toContain('2024\n2024\n$0');
+    expect(text).toContain('2025\n2025\nN/A');
+    expect(text).toContain('Boeing');
+  });
+});
+
 describe('Behavior the code filters leave unchanged', () => {
   it.each(ANALYTICS)(
     '$name: a filters object without code keys sends none of them',

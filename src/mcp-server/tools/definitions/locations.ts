@@ -153,6 +153,8 @@ const CODE_FIELD_DESCRIPTIONS = {
     "Under USA (the default): a US state, DC, territory, freely associated state, or armed-forces code as a 2-letter postal code (NM, PR, FM, AE) or 2-digit FIPS code (35). Under another country: that country's own 2-letter subdivision code (ON with CAN).",
   county:
     'US county FIPS code: 3 digits with state (049 with state NM), or the 5-digit state + county code (35049, Santa Fe County, NM), whose first two digits set the state — the form usaspending_spending_by_geography county rows carry as shape_code.',
+  district:
+    'Current US congressional district: 2 digits with state (07 with WA), or the 4-digit state FIPS + district code (5307), whose first two digits set the state. Use the district code from usaspending_autocomplete_filters type=location or the district geography layer. Can be combined with city, but not county.',
 };
 
 type CodeField = keyof typeof CODE_FIELD_DESCRIPTIONS;
@@ -176,6 +178,11 @@ function locationObject(describe: (field: CodeField) => string) {
         'Expected a county FIPS code: 3 digits with state (e.g. 049) or 5 digits (e.g. 35049)',
         describe('county'),
       ),
+      district: blankableCode(
+        /^(?:\d{2}|\d{4})$/,
+        'Expected a district code: 2 digits with state (e.g. 07) or 4 digits (e.g. 5307)',
+        describe('district'),
+      ),
       city: z.string().optional().describe('City name'),
     })
     .strict()
@@ -191,7 +198,7 @@ function locationObject(describe: (field: CodeField) => string) {
 export const LocationFilterSchema = locationObject(
   (field) => CODE_FIELD_DESCRIPTIONS[field],
 ).describe(
-  'Filter by place of performance. Takes codes, not place names — resolve a state or county name to its code with usaspending_autocomplete_filters type=location. Blank fields are ignored, and an all-blank object is no location filter. The location sent is echoed as applied_location.',
+  'Filter by place of performance. Resolve state, county, or district codes with usaspending_autocomplete_filters type=location. Blank fields are ignored, and an all-blank object is no location filter. The location sent is echoed as applied_location.',
 );
 
 /**
@@ -209,6 +216,7 @@ export interface SentLocation {
   city?: string;
   country: string;
   county?: string;
+  district_current?: string;
   state?: string;
 }
 
@@ -239,13 +247,20 @@ export function resolveLocation(
   const countryIn = read(input?.country)?.toUpperCase();
   const stateIn = read(input?.state)?.toUpperCase();
   const countyIn = read(input?.county);
+  const districtIn = read(input?.district);
   const city = read(input?.city);
-  if (!countryIn && !stateIn && !countyIn && !city) return { ok: true, location: undefined };
+  if (!countryIn && !stateIn && !countyIn && !districtIn && !city)
+    return { ok: true, location: undefined };
 
   const territory = countryIn ? TERRITORY_STATES[countryIn] : undefined;
   const country = territory || !countryIn ? 'USA' : countryIn;
 
   if (country !== 'USA') {
+    if (districtIn) {
+      return fail(
+        `${field}.district "${districtIn}" requires country USA, but ${field}.country is ${country}. Drop district, or set country to USA.`,
+      );
+    }
     if (countyIn) {
       return fail(
         `${field}.county "${countyIn}" is a US county FIPS code, but ${field}.country is ${country}. Drop county, or set country to USA.`,
@@ -279,6 +294,33 @@ export function resolveLocation(
       );
     }
     state = territory;
+  }
+
+  let district: string | undefined;
+  if (districtIn) {
+    const path = `${field}.district "${districtIn}"`;
+    if (countyIn)
+      return fail(`${path} cannot be combined with ${field}.county. Supply one or the other.`);
+    if (state && ARMED_FORCES_STATES.has(state))
+      return fail(
+        `${path} cannot use armed-forces state ${state}. Supply a state with a district.`,
+      );
+    if (districtIn.length === 4) {
+      const fips = districtIn.slice(0, 2);
+      const prefixState = postalForStateFips(fips);
+      if (!prefixState)
+        return fail(`${path} starts with ${fips}, which is not a recognized state FIPS code.`);
+      if (state && state !== prefixState)
+        return fail(
+          `${path} names ${prefixState}, but ${field}.state resolves to ${state}. Supply a district in ${state} or omit state.`,
+        );
+      state = prefixState;
+    }
+    if (!state)
+      return fail(
+        `${path} needs ${field}.state, or send the four-digit state FIPS + district code.`,
+      );
+    district = districtIn.slice(-2);
   }
 
   let county: string | undefined;
@@ -321,6 +363,7 @@ export function resolveLocation(
       country,
       ...(state ? { state } : {}),
       ...(county ? { county } : {}),
+      ...(district ? { district_current: district } : {}),
       ...(city ? { city } : {}),
     },
   };

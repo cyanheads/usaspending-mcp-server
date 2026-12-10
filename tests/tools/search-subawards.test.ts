@@ -1,0 +1,471 @@
+/**
+ * @fileoverview Tool contract tests for cross-prime subaward search with real HTTP request mapping.
+ * @module tests/tools/search-subawards.test
+ */
+
+import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
+import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
+import { createFetchMock, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { searchAwardsTool } from '@/mcp-server/tools/definitions/search-awards.tool.js';
+import { initUSASpendingService } from '@/services/usaspending/usaspending-service.js';
+
+const base = 'https://api.usaspending.gov/api/v2/';
+const search = `${base}search/spending_by_award/`;
+const count = `${base}search/spending_by_award_count/`;
+const http = createFetchMock();
+const primary = {
+  'Sub-Award ID': '00001659',
+  'Sub-Awardee Name': 'PALANTIR USG INC',
+  'Sub-Award Amount': 22_000_000,
+  'Sub-Award Date': '2025-09-23',
+  'Prime Award ID': 'N0002424C2135',
+  'Prime Recipient Name': 'BLUEFORGE ALLIANCE',
+  'Awarding Agency': 'Department of Defense',
+  prime_award_generated_internal_id: 'CONT_AWD_N0002424C2135_9700_-NONE-_-NONE-',
+};
+
+const run = (input: Record<string, unknown>, options?: Parameters<typeof runToolContract>[2]) =>
+  runToolContract(searchAwardsTool, input as never, options);
+
+const textOf = (result: Awaited<ReturnType<typeof run>>) =>
+  result.content.map((block) => (block.type === 'text' ? block.text : '')).join('\n');
+
+const outputOf = (result: Awaited<ReturnType<typeof run>>) =>
+  searchAwardsTool.output.parse(result.structuredContent);
+
+function answer(endpoint: string, body: unknown) {
+  http.route({ method: 'POST', match: endpoint, respond: Response.json(body) });
+}
+
+async function requestBody(endpoint: string, occurrence = 0) {
+  return http.calls.filter((call) => call.request.url === endpoint)[occurrence]?.request.json();
+}
+
+beforeEach(() => {
+  http.reset();
+  http.install();
+  initUSASpendingService({} as AppConfig, {} as StorageService, {
+    baseUrl: base,
+    timeoutMs: 60_000,
+    retryBudgetMs: 60_000,
+  });
+});
+
+afterEach(() => http.restore());
+
+describe('cross-prime award search', () => {
+  it('keeps the existing default prime request and prime result fields', async () => {
+    answer(search, {
+      results: [
+        {
+          'Award ID': 'P-1',
+          'Award Amount': 1234,
+          'Recipient Name': 'Prime recipient',
+          generated_internal_id: 'CONT_AWD_P-1',
+        },
+      ],
+      page_metadata: { page: 1, hasNext: false },
+    });
+    answer(count, {
+      results: { contracts: 1, idvs: 0, loans: 0, grants: 0, direct_payments: 0, other: 0 },
+    });
+    const result = await run({});
+    expect(outputOf(result).results).toEqual([
+      {
+        award_id: 'P-1',
+        award_amount: 1234,
+        recipient_name: 'Prime recipient',
+        generated_internal_id: 'CONT_AWD_P-1',
+      },
+    ]);
+    expect(textOf(result)).toContain('**Award ID:** P-1');
+    expect(await requestBody(search)).toMatchObject({ sort: 'Award Amount', page: 1 });
+    expect(await requestBody(count)).toEqual({
+      filters: { award_type_codes: ['A', 'B', 'C', 'D'] },
+    });
+  });
+
+  it('passes the same filters to the subaward search and count and preserves reported IDs', async () => {
+    answer(search, {
+      results: [primary],
+      page_metadata: {
+        page: 1,
+        hasNext: true,
+        last_record_sort_value: '2200000000',
+        last_record_unique_id: '143121995',
+      },
+    });
+    answer(count, { spending_level: 'subawards', results: { subcontracts: 16, subgrants: 0 } });
+    const result = await run({ subawards: true, recipient_name: 'Palantir', limit: 1 });
+    const effectiveFilters = {
+      award_type_codes: ['A', 'B', 'C', 'D'],
+      recipient_search_text: ['Palantir'],
+    };
+    expect(await requestBody(search)).toMatchObject({
+      spending_level: 'subawards',
+      filters: effectiveFilters,
+      sort: 'Sub-Award Amount',
+      page: 1,
+      limit: 1,
+    });
+    expect(await requestBody(count)).toEqual({
+      spending_level: 'subawards',
+      filters: effectiveFilters,
+    });
+    expect(http.calls).toHaveLength(2);
+    expect(result.structuredContent).toMatchObject({
+      applied_subawards: true,
+      page_metadata: { page: 1, limit: 1, has_next: true, total: 16 },
+      results: [
+        {
+          subaward_id: '00001659',
+          sub_awardee_name: 'PALANTIR USG INC',
+          amount: 22_000_000,
+          action_date: '2025-09-23',
+          prime_award_id: 'N0002424C2135',
+          prime_recipient_name: 'BLUEFORGE ALLIANCE',
+          awarding_agency: 'Department of Defense',
+          prime_award_generated_internal_id: 'CONT_AWD_N0002424C2135_9700_-NONE-_-NONE-',
+        },
+      ],
+    });
+    expect(result.structuredContent).not.toHaveProperty('page_metadata.last_record_sort_value');
+    expect(result.structuredContent).not.toHaveProperty('page_metadata.last_record_unique_id');
+    expect(result.structuredContent).not.toHaveProperty('matches_by_group');
+    for (const token of [
+      '00001659',
+      'PALANTIR USG INC',
+      '$22,000,000',
+      '2025-09-23',
+      'N0002424C2135',
+      'BLUEFORGE ALLIANCE',
+      'Department of Defense',
+      'CONT_AWD_N0002424C2135',
+      'applied_subawards',
+      '16',
+    ])
+      expect(textOf(result)).toContain(token);
+  });
+
+  it.each([
+    [['A'], 'subcontracts'],
+    [['IDV_A'], 'subcontracts'],
+    [['A', 'IDV_A'], 'subcontracts'],
+    [['02'], 'subgrants'],
+    [['06'], 'subgrants'],
+    [['07'], 'subgrants'],
+    [['09'], 'subgrants'],
+    [['02', '06', '07', '09', 'F010'], 'subgrants'],
+  ] as const)('counts codes %j in the %s bucket', async (codes, bucket) => {
+    answer(search, { results: [primary], page_metadata: { page: 1, hasNext: false } });
+    answer(count, { results: { subcontracts: 200, subgrants: 300 } });
+    const result = await run({ subawards: true, filters: { award_type_codes: codes } });
+
+    expect(await requestBody(count)).toEqual({
+      spending_level: 'subawards',
+      filters: { award_type_codes: codes },
+    });
+    const total = bucket === 'subcontracts' ? 200 : 300;
+    expect(outputOf(result).page_metadata).toMatchObject({ total });
+    expect(textOf(result)).toContain(`**Total matches:** ${total}`);
+  });
+
+  it.each([
+    'Sub-Award ID',
+    'Sub-Award Type',
+    'Sub-Awardee Name',
+    'Sub-Award Date',
+    'Sub-Award Amount',
+    'Awarding Agency',
+    'Awarding Sub Agency',
+    'Prime Award ID',
+    'Prime Recipient Name',
+    'prime_award_recipient_id',
+    'Sub-Award Description',
+    'subaward_description_sorted',
+    'Prime Award Recipient UEI',
+    'NAICS',
+    'PSC',
+    'Assistance Listing',
+    'Sub-Award Primary Place of Performance',
+    'Sub-Recipient Location',
+  ])('forwards the subaward sort %s and requests the sort field', async (sort) => {
+    answer(search, { results: [], page_metadata: { page: 1, hasNext: false } });
+    answer(count, { results: { subcontracts: 0 } });
+    const result = await run({ subawards: true, sort, order: 'asc' });
+
+    expect(result.isError).toBeFalsy();
+    expect(await requestBody(search)).toMatchObject({
+      sort,
+      order: 'asc',
+      fields: expect.arrayContaining([sort]),
+    });
+    expect(textOf(result)).toContain('No subawards match');
+  });
+
+  it.each([
+    [{ sort: 'Award Amount' }, 'unsupported_sort', 'listed subaward sort'],
+    [
+      { last_record_sort_value: 'sort', last_record_unique_id: 1 },
+      'subaward_cursor_unsupported',
+      'Remove both cursor fields',
+    ],
+    [
+      { last_record_sort_value: 'sort' },
+      'subaward_cursor_unsupported',
+      'Remove both cursor fields',
+    ],
+    [{ last_record_unique_id: 1 }, 'subaward_cursor_unsupported', 'Remove both cursor fields'],
+    [
+      { filters: { award_type_codes: ['D', 'F008'] } },
+      'subaward_type_class_mismatch',
+      'one search per class',
+    ],
+    [{ page: 506, limit: 99 }, 'subaward_page_window_exceeded', 'last reachable page is 505'],
+    [{ page: 501, limit: 100 }, 'subaward_page_window_exceeded', 'last reachable page is 500'],
+  ] as const)('rejects %j without an upstream call', async (input, reason, hint) => {
+    const result = await run({ subawards: true, ...input });
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: { data: { reason, retryable: false, recovery: { hint: expect.any(String) } } },
+    });
+    expect(textOf(result)).toContain(hint);
+    expect(textOf(result)).toContain(`reason ${reason}`);
+    expect(http.calls).toHaveLength(0);
+  });
+
+  it('rejects invalid subaward flags and subaward-only sorts in prime mode', async () => {
+    const badFlag = await run({ subawards: 'perhaps' });
+    expect(badFlag.isError).toBe(true);
+    expect(textOf(badFlag)).toContain('subawards');
+    const badSort = await run({ subawards: false, sort: 'Sub-Award ID' });
+    expect(badSort.isError).toBe(true);
+    expect(textOf(badSort)).toContain('reason unsupported_sort');
+    expect(http.calls).toHaveLength(0);
+  });
+
+  it('echoes explicit false without changing prime requests or prime rows', async () => {
+    answer(search, { results: [], page_metadata: { page: 1, hasNext: false } });
+    answer(count, {
+      results: { contracts: 0, idvs: 0, loans: 0, grants: 0, direct_payments: 0, other: 0 },
+    });
+    const result = await run({ subawards: false });
+    expect(outputOf(result).applied_subawards).toBe(false);
+    expect(textOf(result)).toContain('**applied_subawards:** false');
+    expect(await requestBody(search)).not.toHaveProperty('spending_level');
+    expect(await requestBody(count)).not.toHaveProperty('spending_level');
+  });
+
+  it('keeps tied subaward numbers across multiple pages, then reports a page past the end', async () => {
+    const rowDates = ['2025-01-01', '2025-01-02', '2025-01-03'];
+    http.route({
+      method: 'POST',
+      match: search,
+      respond: async (request) => {
+        const { page } = (await request.json()) as { page: number };
+        const date = rowDates[page - 1];
+        return Response.json({
+          results: date ? [{ ...primary, 'Sub-Award Date': date }] : [],
+          page_metadata: {
+            page,
+            hasNext: page < 3,
+            last_record_sort_value: 'N0002424C2135',
+            last_record_unique_id: '143121995',
+          },
+        });
+      },
+    });
+    answer(count, { results: { subcontracts: 3 } });
+    for (const [index, date] of rowDates.entries()) {
+      const page = index + 1;
+      const result = await run({ subawards: true, sort: 'Prime Award ID', limit: 1, page });
+      const request = await requestBody(search, index);
+      expect(request).toMatchObject({ page, limit: 1, sort: 'Prime Award ID' });
+      expect(request).not.toHaveProperty('last_record_sort_value');
+      expect(request).not.toHaveProperty('last_record_unique_id');
+      const output = outputOf(result);
+      expect(output.page_metadata).toEqual({
+        page,
+        limit: 1,
+        total: 3,
+        has_next: page < 3,
+      });
+      expect(output.results).toMatchObject([{ subaward_id: '00001659', action_date: date }]);
+      expect(textOf(result)).toContain(date);
+    }
+    const pastEnd = await run({ subawards: true, sort: 'Prime Award ID', limit: 1, page: 4 });
+    expect(pastEnd.structuredContent).toMatchObject({
+      results: [],
+      page_metadata: { page: 4, limit: 1, total: 3, has_next: false },
+      notice: expect.stringContaining('past the end of the 3 matching results'),
+    });
+    expect(textOf(pastEnd)).toContain('earlier page');
+  });
+
+  it('preserves a zero amount and leaves unavailable row identifiers absent', async () => {
+    answer(search, {
+      results: [
+        {
+          'Sub-Award ID': '00001000',
+          'Sub-Award Amount': 0,
+          prime_award_internal_id: 1234,
+          prime_award_generated_internal_id: null,
+        },
+        {
+          'Sub-Award ID': null,
+          'Prime Award ID': 'PRIME-2',
+          prime_award_generated_internal_id: 'CHAIN-2',
+        },
+      ],
+      page_metadata: { page: 1, hasNext: false, last_record_sort_value: '0' },
+    });
+    answer(count, { results: { subcontracts: 2 } });
+    const result = await run({ subawards: true });
+    expect(outputOf(result).results).toEqual([
+      { subaward_id: '00001000', amount: 0 },
+      { prime_award_id: 'PRIME-2', prime_award_generated_internal_id: 'CHAIN-2' },
+    ]);
+    expect(textOf(result)).toContain('**Subaward amount:** $0');
+    expect(textOf(result)).toContain('CHAIN-2');
+    expect(textOf(result)).not.toContain('1234');
+  });
+
+  it.each([
+    [50_007, '12 matching subawards lie beyond this page', true],
+    [49_995, undefined, undefined],
+    [undefined, 'This page is full and the total is unknown', undefined],
+  ] as const)(
+    'discloses the actual last page at limit 99 with total %s',
+    async (total, guidance, truncated) => {
+      answer(search, {
+        results: Array.from({ length: 99 }, () => primary),
+        page_metadata: { page: 505, hasNext: false },
+      });
+      answer(count, { results: total === undefined ? { subgrants: 7 } : { subcontracts: total } });
+      const result = await run({ subawards: true, page: 505, limit: 99 });
+      const output = outputOf(result);
+      expect(output.page_metadata).toMatchObject({
+        page: 505,
+        limit: 99,
+        has_next: false,
+      });
+      if (truncated) expect(result.structuredContent).toHaveProperty('truncated', true);
+      else expect(result.structuredContent).not.toHaveProperty('truncated');
+      const rendered = textOf(result);
+      if (guidance) {
+        expect(result.structuredContent).toHaveProperty(
+          'notice',
+          expect.stringContaining(guidance),
+        );
+        expect(rendered).toContain(guidance);
+        expect(rendered).toContain('49,995 of the 50,000-result page-number window');
+        expect(rendered).toContain('Narrow the filters');
+      } else {
+        expect(rendered).not.toContain('last reachable page');
+      }
+      expect(rendered).not.toContain('request page 506');
+    },
+  );
+
+  it('discloses a failed count beside an empty page without claiming zero matches', async () => {
+    answer(search, { results: [], page_metadata: { page: 1, hasNext: false } });
+    http.route({ method: 'POST', match: count, respond: new Response(null, { status: 503 }) });
+    const result = await run({ subawards: true, recipient_name: 'No Such Recipient' });
+
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).not.toHaveProperty('page_metadata.total');
+    expect(result.structuredContent).toMatchObject({
+      unavailable_sections: [{ section: 'total', reason: 'api_unavailable', retryable: true }],
+    });
+    expect(textOf(result)).toContain('The API did not supply a total match count.');
+    expect(textOf(result)).toContain('total: api_unavailable (retryable)');
+    expect(http.calls.filter((call) => call.request.url === count)).toHaveLength(1);
+  });
+
+  it('cuts a still-pending subaward count two seconds after its page is ready', async () => {
+    vi.useFakeTimers();
+    try {
+      answer(search, { results: [primary], page_metadata: { page: 1, hasNext: false } });
+      http.route({
+        method: 'POST',
+        match: count,
+        respond: (request) =>
+          new Promise<Response>((_resolve, reject) => {
+            request.signal.addEventListener('abort', () => reject(request.signal.reason), {
+              once: true,
+            });
+          }),
+      });
+      const pending = run({ subawards: true, limit: 1 });
+      let answered = false;
+      const observed = pending.then((result) => {
+        answered = true;
+        return result;
+      });
+      await vi.advanceTimersByTimeAsync(2_001);
+      const answeredWithinGrace = answered;
+      await vi.runAllTimersAsync();
+      const result = await observed;
+
+      expect(answeredWithinGrace).toBe(true);
+      expect(http.calls.find((call) => call.request.url === count)?.request.signal.aborted).toBe(
+        true,
+      );
+      expect(result.structuredContent).toMatchObject({
+        results: [{ subaward_id: primary['Sub-Award ID'] }],
+        page_metadata: { has_next: true },
+        unavailable_sections: [{ section: 'total', reason: 'api_timeout', retryable: true }],
+      });
+      expect(result.structuredContent).not.toHaveProperty('page_metadata.total');
+      expect(textOf(result)).toContain('Request page 2');
+      expect(textOf(result)).toContain('total: api_timeout (retryable)');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    [1, 0],
+    [2, 1],
+  ])('omits the total when page %s contradicts count %s', async (page, total) => {
+    answer(search, { results: [primary], page_metadata: { page, hasNext: false } });
+    answer(count, { results: { subcontracts: total } });
+    const result = await run({ subawards: true, page, limit: 1 });
+
+    expect(result.structuredContent).not.toHaveProperty('page_metadata.total');
+    expect(result.structuredContent).not.toHaveProperty('totalCount');
+    expect(result.structuredContent).toMatchObject({
+      page_metadata: { has_next: true },
+      unavailable_sections: [{ section: 'total', reason: 'api_unavailable', retryable: true }],
+    });
+    expect(textOf(result)).toContain('conflicts with the search page');
+  });
+
+  it('cancels a pending count with the caller instead of returning a partial result', async () => {
+    const controller = new AbortController();
+    const started = Promise.withResolvers<void>();
+    answer(search, { results: [primary], page_metadata: { page: 1, hasNext: false } });
+    http.route({
+      method: 'POST',
+      match: count,
+      respond: (request) =>
+        new Promise<Response>((_resolve, reject) => {
+          request.signal.addEventListener('abort', () => reject(request.signal.reason), {
+            once: true,
+          });
+          started.resolve();
+        }),
+    });
+    const pending = run({ subawards: true }, { context: { signal: controller.signal } });
+    await started.promise;
+    controller.abort();
+    const result = await pending;
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).not.toHaveProperty('unavailable_sections');
+    expect(textOf(result)).toMatch(/cancel|abort/i);
+    expect(http.calls.find((call) => call.request.url === count)?.request.signal.aborted).toBe(
+      true,
+    );
+  });
+});

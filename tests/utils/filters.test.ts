@@ -33,7 +33,7 @@ describe('effective filter validation', () => {
   it.each([
     'ABCDEFGHIJKL',
     '00000000-0000-0000-0000-000000000000',
-    '00000000-0000-0000-0000-000000000000-p',
+    '00000000-0000-0000-0000-000000000000-PC',
     '00000000-0000-0000-0000-000000000000-X',
     '00000000-0000-0000-0000-00000000000Z-P',
   ])('rejects malformed recipient %s', (recipient_id) => {
@@ -536,7 +536,7 @@ const advertised = (fields: z.ZodRawShape) =>
 const stripDescriptions = (node: unknown): unknown =>
   JSON.parse(JSON.stringify(node, (key, value) => (key === 'description' ? undefined : value)));
 
-const CODE_FIELDS = ['country', 'state', 'county'] as const;
+const CODE_FIELDS = ['country', 'state', 'county', 'district'] as const;
 
 describe('location filters (#109)', () => {
   /** Award search's top-level location_filter, the full statement of the location fields. */
@@ -549,7 +549,7 @@ describe('location filters (#109)', () => {
 
     expect(required ?? []).toEqual([]);
     for (const field of [pop, recipient]) {
-      expect(Object.keys(field?.properties ?? {})).toEqual(['country', 'state', 'county', 'city']);
+      expect(Object.keys(field?.properties ?? {})).toEqual([...CODE_FIELDS, 'city']);
       expect(field?.additionalProperties).toBe(false);
     }
     expect(pop?.description).toContain('usaspending_autocomplete_filters type=location');

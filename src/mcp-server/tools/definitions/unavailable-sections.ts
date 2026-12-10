@@ -7,7 +7,7 @@
  */
 
 import { type Context, z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, McpError, timeout } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 
 /** Why a section is missing, mapped from the service's typed upstream failure reasons. */
@@ -19,6 +19,30 @@ export interface UnavailableSection<S extends string = string> {
   reason: (typeof UNAVAILABLE_REASONS)[number];
   retryable: boolean;
   section: S;
+}
+
+/** Wait a bounded grace period for an optional read. The caller aborts work it stops waiting for. */
+export async function settleWithinGrace<T>(
+  leg: Promise<PromiseSettledResult<T>>,
+  graceMs: number,
+  message: string,
+): Promise<PromiseSettledResult<T>> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<PromiseSettledResult<T>>((resolve) => {
+    timer = setTimeout(
+      () =>
+        resolve({
+          status: 'rejected',
+          reason: timeout(message, { reason: 'api_timeout', retryable: true }),
+        }),
+      graceMs,
+    );
+  });
+  try {
+    return await Promise.race([leg, expired]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /**

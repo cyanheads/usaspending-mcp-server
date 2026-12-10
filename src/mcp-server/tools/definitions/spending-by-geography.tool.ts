@@ -15,6 +15,15 @@ import {
   describeAgencyFilters,
   resolveAgencyFilters,
 } from './agency-filters.js';
+import {
+  ANALYTICS_RECIPIENT_NAME_FIELD,
+  AWARD_SCOPE_FILTER_ENRICHMENT,
+  AWARD_SCOPE_FILTER_FIELDS,
+  applyAwardScope,
+  awardScopeEcho,
+  describeAwardScope,
+  resolveAwardScope,
+} from './award-scope-filters.js';
 import { countInput } from './count-limit.js';
 import {
   ANALYTICS_DATE_FIELDS,
@@ -66,6 +75,8 @@ const SpendingFiltersSchema = z
         'NAICS codes: canonical 2, 4, or 6 digits; recognized ASCII integer aliases normalize whitespace, plus, leading zeros and digit underscores; unclassified spellings remain provider-validated',
       ),
     ...CODE_FILTER_FIELDS,
+    ...AWARD_SCOPE_FILTER_FIELDS,
+    recipient_name: ANALYTICS_RECIPIENT_NAME_FIELD,
     ...LOCATION_FILTER_FIELDS,
     time_period_start: optionalIsoDate(
       'Start of time period (YYYY-MM-DD), 2007-10-01 or later. Given alone, the period runs through today (UTC).',
@@ -171,7 +182,9 @@ export const spendingByGeographyTool = tool('usaspending_spending_by_geography',
     subawards: z
       .boolean()
       .default(false)
-      .describe('Include subaward data instead of prime award data'),
+      .describe(
+        'Include subaward data instead of prime award data. Use filters.recipient_name to search subaward recipients. USAspending rejects filters.recipient_id in this mode.',
+      ),
   }),
 
   output: z.object({
@@ -226,6 +239,7 @@ export const spendingByGeographyTool = tool('usaspending_spending_by_geography',
       .string()
       .optional()
       .describe('Normalized recipient hash and level sent'),
+    ...AWARD_SCOPE_FILTER_ENRICHMENT,
     applied_scope: z
       .string()
       .describe('Location scope applied: place_of_performance or recipient_location'),
@@ -324,15 +338,31 @@ export const spendingByGeographyTool = tool('usaspending_spending_by_geography',
       when: 'An active analytics recipient_id is malformed.',
       retryable: false,
       recovery:
-        'Use recipient_id from usaspending_search_recipients: hexadecimal 8-4-4-4-12 hash followed by uppercase -P, -C, or -R.',
+        'Use recipient_id from usaspending_search_recipients: hexadecimal 8-4-4-4-12 hash followed by -P, -C, or -R (case-insensitive).',
+    },
+    {
+      reason: 'invalid_federal_account',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'An effective federal_accounts item is not an AGENCY-MAIN code.',
+      retryable: false,
+      recovery:
+        'Use a three-digit agency and four-digit main account code, such as 014-1125, from usaspending_search_federal_accounts.',
+    },
+    {
+      reason: 'invalid_recipient_type',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'An effective recipient_types item is not a USAspending business category code.',
+      retryable: false,
+      recovery:
+        'Choose an exact code from the recipient_types field description, such as small_business or nonprofit.',
     },
     {
       reason: 'invalid_location',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'filters.place_of_performance_location or filters.recipient_location names an unknown US state, a county without a state or under an armed-forces code, a county or FIPS-number state under a non-USA country, or parts that place it in different states.',
+      when: 'A location filter names an unknown US state, a short county or district code without a state, a county or district under an armed-forces code, a county, district, or FIPS-number state under a non-USA country, a county and district together, or parts that name different states.',
       retryable: false,
       recovery:
-        "Under country USA (the default) or a US territory code, send state as a postal code (NM) or 2-digit FIPS code (35), and county as 3 digits with that state or as the 5-digit state + county code (35049). Under another country, send state as that country's own 2-letter subdivision code and no county.",
+        'Under USA (the default) or a US territory, send state as a postal code or 2-digit FIPS code. Send a short county or district code with its state, or a combined 5-digit county or 4-digit district code. Choose either county or district. Under another country, send its own 2-letter subdivision code and omit county and district.',
     },
     {
       reason: 'api_unavailable',
@@ -398,6 +428,10 @@ export const spendingByGeographyTool = tool('usaspending_spending_by_geography',
     const { locations } = located;
     const { filters, timePeriod, codes } = buildFilters({ ...input.filters, ...effective });
     applyLocationFilters(filters, locations);
+    const scoped = resolveAwardScope(input.filters ?? {});
+    if ('reason' in scoped) throw ctx.fail(scoped.reason, scoped.message);
+    const awardScope = scoped.scope;
+    applyAwardScope(filters, awardScope);
     const inverted = invertedRangeMessage(timePeriod, ANALYTICS_DATE_FIELDS);
     if (inverted) {
       throw ctx.fail('date_range_inverted', inverted);
@@ -477,6 +511,7 @@ export const spendingByGeographyTool = tool('usaspending_spending_by_geography',
         ? { applied_naics_codes: effective.naics_codes.join(', ') }
         : {}),
       ...codeFilterEcho(codes),
+      ...awardScopeEcho(awardScope),
       ...locationFilterEcho(locations),
       ...(timePeriod
         ? {
@@ -520,6 +555,7 @@ export const spendingByGeographyTool = tool('usaspending_spending_by_geography',
     if (areas.length === 0) {
       const codeParts = [...describeCodeFilters(codes), ...describeAgencyFilters(agencies.names)];
       if (effective.recipient_id) codeParts.push(`recipient_id=${effective.recipient_id}`);
+      codeParts.push(...describeAwardScope(awardScope));
       codeParts.push(...describeLocationFilters(locations));
       notices.push(
         `No spending data matched the filters${codeParts.length ? ` (${codeParts.join(', ')})` : ''} for the selected geography. ` +

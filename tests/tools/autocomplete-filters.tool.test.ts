@@ -942,6 +942,11 @@ describe('autocompleteFiltersTool', () => {
 
 /** `autocomplete/location/` responses below are verbatim live bodies unless named synthetic. */
 describe('type location (#108)', () => {
+  it('advertises both consumers of the four-digit district code', () => {
+    const guidance = autocompleteFiltersTool.output.shape.results.element.shape.code.description;
+    expect(guidance).toContain("a location filter's district");
+    expect(guidance).toContain('district shape_codes');
+  });
   afterEach(() => {
     vi.unstubAllEnvs();
     mockAutocompleteLocation.mockReset();

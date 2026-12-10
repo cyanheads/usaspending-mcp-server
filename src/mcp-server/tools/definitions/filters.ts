@@ -22,7 +22,7 @@ const PARENT_RECIPIENT_SCOPE =
   'A -P recipient ID covers awards USAspending attributes to that parent. Historical parent attribution can vary. For the entity’s own awards, use the returned -C ID for awards recorded with a parent or the returned -R ID for awards recorded without one. Check both when usaspending_search_recipients returns both. Use returned IDs directly.';
 
 /** Describe the recipient hash and the attribution role it selects. */
-export const RECIPIENT_FILTER_DESCRIPTION = `recipient_id from usaspending_search_recipients: hexadecimal 8-4-4-4-12 hash plus uppercase -P, -C, or -R; hash letters normalize to lowercase; empty is unset. ${PARENT_RECIPIENT_SCOPE}`;
+export const RECIPIENT_FILTER_DESCRIPTION = `recipient_id from usaspending_search_recipients: hexadecimal 8-4-4-4-12 hash plus -P, -C, or -R, case-insensitive. The hash is sent lowercase and the suffix uppercase; empty is unset. ${PARENT_RECIPIENT_SCOPE}`;
 
 /** Disclose the attribution scope of an effective, normalized parent ID. */
 export function parentRecipientNotice(recipientId: string | undefined): string | undefined {
@@ -91,20 +91,20 @@ export function normalizeEffectiveFilters(
   const recipient = f.recipient_id;
   if (
     recipient &&
-    !/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}-[PCR]$/.test(
-      recipient,
-    )
+    !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}-[pcr]$/i.test(recipient)
   )
     return {
       reason: 'invalid_recipient_id',
       message:
-        'filters.recipient_id must be a hexadecimal 8-4-4-4-12 hash followed by uppercase -P, -C, or -R from usaspending_search_recipients.',
+        'filters.recipient_id must be a hexadecimal 8-4-4-4-12 hash followed by -P, -C, or -R (case-insensitive) from usaspending_search_recipients.',
     };
   return {
     ...(f.keywords?.length ? { keywords: f.keywords } : {}),
     ...(naics.length ? { naics_codes: naics } : {}),
     ...(recipient
-      ? { recipient_id: `${recipient.slice(0, -2).toLowerCase()}${recipient.slice(-2)}` }
+      ? {
+          recipient_id: `${recipient.slice(0, -2).toLowerCase()}${recipient.slice(-2).toUpperCase()}`,
+        }
       : {}),
   };
 }
@@ -390,7 +390,7 @@ const RECIPIENT_LOCATION_DIFFERENCE =
  */
 export const LOCATION_FILTER_FIELDS = {
   place_of_performance_location: LocationFilterSchema.describe(
-    'Filter by place of performance — where the work is done. Takes codes, not place names — resolve a state or county name to its code with usaspending_autocomplete_filters type=location. Blank fields are ignored, and an all-blank object is no location filter. The location sent is echoed as applied_location.',
+    'Filter by place of performance — where the work is done. Resolve state, county, or district codes with usaspending_autocomplete_filters type=location. Blank fields are ignored, and an all-blank object is no location filter. The location sent is echoed as applied_location.',
   ),
   recipient_location: locationFilterTwin('filters.place_of_performance_location').describe(
     `Same as filters.place_of_performance_location, ${RECIPIENT_LOCATION_DIFFERENCE}`,

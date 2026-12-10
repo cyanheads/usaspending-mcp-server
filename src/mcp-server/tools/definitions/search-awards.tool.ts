@@ -6,11 +6,12 @@
  */
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode, timeout } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import {
   type AwardCounts,
   getUSASpendingService,
+  type SubawardCountBucket,
 } from '@/services/usaspending/usaspending-service.js';
 import {
   AGENCY_FILTER_ENRICHMENT,
@@ -20,6 +21,14 @@ import {
   describeAgencyFilters,
   resolveAgencyFilters,
 } from './agency-filters.js';
+import {
+  AWARD_SCOPE_FILTER_ENRICHMENT,
+  AWARD_SCOPE_FILTER_FIELDS,
+  applyAwardScope,
+  awardScopeEcho,
+  describeAwardScope,
+  resolveAwardScope,
+} from './award-scope-filters.js';
 import { countLimit, LimitClampSchema, limitClampTrailer } from './count-limit.js';
 import {
   ANALYTICS_DATE_FIELDS,
@@ -58,8 +67,17 @@ import { formatCurrency } from './formatting.js';
 import { LocationFilterSchema, resolveLocation } from './locations.js';
 import { emptyPageNotice, resolveHasNext } from './pagination.js';
 import {
+  formatSubawardRow,
+  readSubawardPage,
+  SUBAWARD_COUNT_GRACE_MS,
+  SUBAWARD_ROW_FIELDS,
+  SUBAWARD_SORTS,
+  subawardContinuation,
+} from './subaward-search.js';
+import {
   renderUnavailableSections,
   settleSection,
+  settleWithinGrace,
   type UnavailableSection,
   unavailableNotice,
   unavailableSectionSchema,
@@ -114,6 +132,11 @@ const LOAN_SORTS = [
 ] as const;
 
 type AwardSort = (typeof CONTRACT_SORTS)[number] | (typeof LOAN_SORTS)[number];
+const PRIME_SORTS = [
+  ...new Set<AwardSort>(CONTRACT_SORTS).difference(new Set(LOAN_SORTS)),
+  ...LOAN_SORTS,
+];
+const SEARCH_SORTS = [...new Set([...PRIME_SORTS, ...SUBAWARD_SORTS])];
 
 interface AwardTypeGroup {
   codes: readonly string[];
@@ -206,35 +229,6 @@ const COUNT_DEADLINE_MS = 10_000;
  */
 const GROUP_COUNT_GRACE_MS = 2_000;
 
-/**
- * The group count's settled result, or a timeout standing in for it once it has run
- * {@link GROUP_COUNT_GRACE_MS} past the search and the total count. The caller
- * aborts the request it stopped waiting for.
- */
-async function settleWithinGrace<T>(
-  leg: Promise<PromiseSettledResult<T>>,
-): Promise<PromiseSettledResult<T>> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const cut = new Promise<PromiseSettledResult<T>>((resolve) => {
-    timer = setTimeout(
-      () =>
-        resolve({
-          status: 'rejected',
-          reason: timeout(
-            `The count across award-type groups was still running ${GROUP_COUNT_GRACE_MS / 1000} s after the search and the total count finished, so it was cut.`,
-            { reason: 'api_timeout', retryable: true },
-          ),
-        }),
-      GROUP_COUNT_GRACE_MS,
-    );
-  });
-  try {
-    return await Promise.race([leg, cut]);
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
 /** search/spending_by_award/ answers a limit above 100 with a 422. */
 const LIMIT = countLimit({ tool: 'usaspending_search_awards', default: 10, cap: 100 });
 
@@ -279,10 +273,16 @@ function knownTotalGuidance(page: number, limit: number, total: number): string 
 
 export const searchAwardsTool = tool('usaspending_search_awards', {
   title: 'Search Federal Awards',
-  description: `Search federal awards by keyword, recipient, agency, award type, NAICS code, assistance listing (CFDA) number, PSC, DEF code, extent competed, set-aside, contract pricing, location, or date range. Location filters by place of performance (location_filter, or filters.place_of_performance_location, which overrides it) or by where the recipient is based (filters.recipient_location). The contract filters extent_competed_type_codes, set_aside_type_codes, and contract_pricing_type_codes take the FPDS codes usaspending_get_award returns: 1–8 letters or digits, sent uppercased; an empty list is unset, several values match any of them, and an unknown code matches nothing. Only contracts and IDVs carry these codes, so a call whose award types include an assistance code is rejected as contract_filters_type_mismatch. Returns ranked award summaries including recipient names, amounts, awarding agencies, and generated award IDs for use with usaspending_get_award; loan rows carry loan value, subsidy cost, and issue date in place of award amount and dates. Rows carry the recipient_id that opens usaspending_get_recipient, and the recipient UEI, when upstream has them; page_metadata.total counts every match for the call's filters and award_type_codes. Page numbers reach results up to a ${MAX_PAGE_OFFSET.toLocaleString()}-result offset (page × limit); past it, continue with last_record_sort_value and last_record_unique_id from page_metadata, which the upstream returns only while page × limit is under ${CURSOR_WINDOW_OFFSET.toLocaleString()}, so capture the pair before then. With both cursor fields supplied, page is ignored. Award types: A/B/C/D = contracts, IDV_A–IDV_E = IDVs, 02/03/04/05/F001/F002 = grants, 06/10/F006/F007 = direct payments, 07/08/F003/F004 = loans, 09/11/-1/F005/F008/F009/F010 = other assistance. Dates must be ISO 8601 (YYYY-MM-DD). Earliest data: 2007-10-01 via search API. DoD contracts have a 90-day publication lag.`,
+  description: `Search federal awards by keyword, recipient, agency, award type, federal account, recipient business type, NAICS code, assistance listing (CFDA) number, PSC, DEF code, extent competed, set-aside, contract pricing, location, or date range. Location filters by place of performance (location_filter, or filters.place_of_performance_location, which overrides it) or by where the recipient is based (filters.recipient_location). The contract filters extent_competed_type_codes, set_aside_type_codes, and contract_pricing_type_codes take the FPDS codes usaspending_get_award returns: 1–8 letters or digits, sent uppercased; an empty list is unset, several values match any of them, and an unknown code matches nothing. Only contracts and IDVs carry these codes, so a call whose award types include an assistance code is rejected as contract_filters_type_mismatch. Prime search returns ranked award summaries including recipient names, amounts, awarding agencies, and generated award IDs for use with usaspending_get_award; loan rows carry loan value, subsidy cost, and issue date in place of award amount and dates. Rows carry the recipient_id that opens usaspending_get_recipient, and the recipient UEI, when upstream has them; page_metadata.total counts every match for the call's filters and award_type_codes. Set subawards to true to search across primes by subaward recipient. Pass prime_award_generated_internal_id to usaspending_get_award or usaspending_get_award_subawards. Use page numbers for subawards and narrow the filters beyond the page-number window. Prime page numbers reach results up to a ${MAX_PAGE_OFFSET.toLocaleString()}-result offset (page × limit); past it, continue with last_record_sort_value and last_record_unique_id from page_metadata, which the upstream returns only while page × limit is under ${CURSOR_WINDOW_OFFSET.toLocaleString()}, so capture the pair before then. With both cursor fields supplied, page is ignored. Award types: A/B/C/D = contracts, IDV_A–IDV_E = IDVs, 02/03/04/05/F001/F002 = grants, 06/10/F006/F007 = direct payments, 07/08/F003/F004 = loans, 09/11/-1/F005/F008/F009/F010 = other assistance. Dates must be ISO 8601 (YYYY-MM-DD). Earliest data: 2007-10-01 via search API. DoD contracts have a 90-day publication lag.`,
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: true },
 
   input: z.object({
+    subawards: z
+      .boolean()
+      .optional()
+      .describe(
+        'Search across prime awards for subawards when true. Defaults to false (prime awards). In subaward mode, recipient_name matches the sub-awardee, and only page-number pagination is supported.',
+      ),
     keyword: z
       .string()
       .optional()
@@ -294,14 +294,14 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
       .min(1)
       .default(['A', 'B', 'C', 'D'])
       .describe(
-        `Filter by award type codes. All codes must belong to a single group: ${AWARD_TYPE_GROUP_LIST}. Defaults to contracts. Mixing groups causes a 422 error. The group decides which sort values apply.`,
+        `Filter by award type codes. Defaults to contracts. Prime search accepts one group: ${AWARD_TYPE_GROUP_LIST}. Subaward search accepts any mix within procurement (contracts and IDVs) or within assistance (grants, direct payments, loans and other assistance).`,
       ),
     ...AGENCY_FILTER_FIELDS,
     recipient_name: z
       .string()
       .optional()
       .describe(
-        "Filter by recipient name (partial match); maps to this endpoint's recipient_search_text. This endpoint has no recipient_id filter — use usaspending_search_recipients to look up a recipient by name.",
+        "Filter by recipient name (partial match); matches the sub-awardee in subaward mode. Maps to this endpoint's recipient_search_text. This endpoint has no recipient_id filter — use usaspending_search_recipients to look up a recipient by name.",
       ),
     naics_codes: z
       .array(z.string())
@@ -310,6 +310,7 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
         'NAICS codes: canonical 2, 4, or 6 digits; recognized ASCII integer aliases normalize whitespace, plus, leading zeros and digit underscores; unclassified spellings remain provider-validated. Use usaspending_autocomplete_filters type=naics to look up codes.',
       ),
     ...CODE_FILTER_FIELDS,
+    ...AWARD_SCOPE_FILTER_FIELDS,
     ...CONTRACT_FILTER_FIELDS,
     time_period: z
       .object({
@@ -327,20 +328,10 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
       ),
     location_filter: LocationFilterSchema,
     sort: z
-      .enum([
-        'Award Amount',
-        'Total Outlays',
-        'Start Date',
-        'End Date',
-        'Loan Value',
-        'Subsidy Cost',
-        'Issued Date',
-        'Recipient Name',
-        'Awarding Agency',
-      ])
+      .enum(SEARCH_SORTS)
       .optional()
       .describe(
-        'Sort field for results. Loans (07/08/F003/F004) sort by Loan Value, Subsidy Cost, Issued Date, Recipient Name, or Awarding Agency, defaulting to Loan Value. Every other group sorts by Award Amount, Total Outlays, Start Date, End Date, Recipient Name, or Awarding Agency, defaulting to Award Amount — except IDVs, which have no End Date. A sort the group does not support is rejected before the search runs.',
+        `Sort field for results. Subaward sorts (default Sub-Award Amount): ${SUBAWARD_SORTS.join(', ')}. Prime loans sort by Loan Value, Subsidy Cost, Issued Date, Recipient Name, or Awarding Agency, defaulting to Loan Value. Other prime groups sort by Award Amount, Total Outlays, Start Date, End Date, Recipient Name, or Awarding Agency, defaulting to Award Amount. IDVs do not support End Date.`,
       ),
     order: z.enum(['asc', 'desc']).default('desc').describe('Sort direction'),
     limit: LIMIT.schema.describe('Awards per page. Default 10, at most 100 per call.'),
@@ -372,6 +363,7 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
         recipient_name: z.string().optional().describe('Same as the top-level recipient_name.'),
         naics_codes: z.array(z.string()).optional().describe('Same as the top-level naics_codes.'),
         ...nestedTwins(CODE_FILTER_FIELDS),
+        ...nestedTwins(AWARD_SCOPE_FILTER_FIELDS),
         ...nestedTwins(CONTRACT_FILTER_FIELDS),
         ...NESTED_LOCATION_FILTER_FIELDS,
         time_period_start: optionalIsoDate('Same as the top-level time_period.start_date.'),
@@ -385,6 +377,10 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
   }),
 
   output: z.object({
+    applied_subawards: z
+      .boolean()
+      .optional()
+      .describe('Whether the explicitly requested subaward mode was applied.'),
     results: z
       .array(
         z
@@ -410,7 +406,10 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
               .string()
               .optional()
               .describe('Recipient Unique Entity Identifier. Absent when upstream has none.'),
-            award_amount: z.number().optional().describe('Total award amount in USD'),
+            award_amount: z
+              .number()
+              .optional()
+              .describe('Award amount in USD. For IDVs, covers the IDV record itself.'),
             total_outlays: z.number().optional().describe('Total outlays in USD'),
             loan_value: z
               .number()
@@ -449,20 +448,25 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
               })
               .optional()
               .describe('Place of performance location'),
+            ...SUBAWARD_ROW_FIELDS,
           })
           .describe('Award summary with amounts, agencies, and chaining IDs'),
       )
-      .describe('Matching award summaries'),
+      .describe('Matching prime award or subaward summaries'),
     page_metadata: z
       .object({
-        has_next: z.boolean().describe('Whether more results remain.'),
+        has_next: z
+          .boolean()
+          .describe(
+            'Whether another page is available. Always false on the last reachable subaward page.',
+          ),
         page: z.number().describe('Current page number'),
         limit: z.number().describe('Results per page'),
         total: z
           .number()
           .optional()
           .describe(
-            "Awards matching every filter, award_type_codes included, across all pages: codes naming part of a group count only that part, so matches_by_group's entry for the group can exceed it. Absent when the total count failed; unavailable_sections then names it.",
+            'Prime awards or subawards matching every filter, award_type_codes included, across all pages. In prime mode, codes naming part of a group count only that part and matches_by_group can exceed it. When the count is unavailable, this field is omitted and unavailable_sections names total.',
           ),
         last_record_sort_value: z
           .string()
@@ -478,7 +482,7 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
           ),
       })
       .describe(
-        `Pagination metadata: has_next, the page and limit, the total match count, and the keyset cursor pair. With total known on page-number paging, has_next is true exactly when rows lie past this page. Without it — the count failed, or the page came by cursor — has_next is true on any full page, because the upstream's own next-page flag reads false on every page past a ${CURSOR_WINDOW_OFFSET.toLocaleString()}-result offset; an exactly-full final page then reports one page more than exists, and a short or empty page marks the end. The cursor pair is absent once page × limit reaches ${CURSOR_WINDOW_OFFSET.toLocaleString()}, where the upstream stops emitting it.`,
+        `Pagination metadata includes the page, limit, has_next, and total when known. Subawards use page numbers only. At the last reachable subaward page, has_next is false even when more matches exist. For prime awards with total known on page-number paging, has_next is true exactly when rows lie past this page. Without it — the count failed, or the page came by cursor — has_next is true on any full page, because the upstream's own next-page flag reads false on every page past a ${CURSOR_WINDOW_OFFSET.toLocaleString()}-result offset; an exactly-full final page then reports one page more than exists, and a short or empty page marks the end. The prime cursor pair is absent once page × limit reaches ${CURSOR_WINDOW_OFFSET.toLocaleString()}, where the upstream stops emitting it.`,
       ),
     matches_by_group: z
       .object({
@@ -523,10 +527,7 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
         'Notices the USAspending API returned with this response — e.g. a supplied filter it ignored because this endpoint does not support it. Every successful response also carries a standing advisory that search covers 2007-10-01 onward; that advisory is boilerplate, not a verdict on the dates requested. Present whenever the API returns any messages.',
       ),
     applied_keyword: z.string().optional().describe('Keyword filter applied to this search'),
-    applied_recipient_name: z
-      .string()
-      .optional()
-      .describe('Effective recipient name sent upstream'),
+    ...AWARD_SCOPE_FILTER_ENRICHMENT,
     applied_award_type_codes: z.string().describe('Award type codes sent, comma-separated'),
     ...AGENCY_FILTER_ENRICHMENT,
     applied_naics_codes: z
@@ -579,7 +580,7 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
       .array(UnavailableSectionSchema)
       .optional()
       .describe(
-        `Present when a count request failed, was rejected, or ran past the ${COUNT_DEADLINE_MS / 1000}-second deadline both counts share, or when the group count ran more than ${GROUP_COUNT_GRACE_MS / 1000} s past the search and the total count; the awards on the page are unaffected. Absent when every count sent loaded.`,
+        `Present when a count request failed, was rejected, or ran past the ${COUNT_DEADLINE_MS / 1000}-second count deadline. The prime group count is also cut ${GROUP_COUNT_GRACE_MS / 1000} s after the search and total count finish; the subaward count is cut ${SUBAWARD_COUNT_GRACE_MS / 1000} s after the search finishes, or dropped if it contradicts the page. The rows on the page are unaffected. Absent when every count sent loaded consistently.`,
       ),
     limitClamp: LimitClampSchema,
     notice: z
@@ -616,6 +617,29 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
   },
 
   errors: [
+    {
+      reason: 'subaward_cursor_unsupported',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'A keyset cursor field was supplied in subaward mode.',
+      retryable: false,
+      recovery: 'Remove both cursor fields and use page numbers with the same limit and filters.',
+    },
+    {
+      reason: 'subaward_page_window_exceeded',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'A subaward page multiplied by the applied limit exceeds the page-number window.',
+      retryable: false,
+      recovery:
+        'Request an earlier page at this limit, or narrow the filters to reach additional subawards.',
+    },
+    {
+      reason: 'subaward_type_class_mismatch',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'Subaward search mixes procurement and assistance award type codes.',
+      retryable: false,
+      recovery:
+        'Send procurement codes or assistance codes in each search. Run one search per class to cover both.',
+    },
     {
       reason: 'invalid_keyword',
       code: JsonRpcErrorCode.ValidationError,
@@ -711,12 +735,28 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
         'Set award_type_codes to contracts A/B/C/D (the default) or IDVs IDV_A/IDV_B/IDV_B_A/IDV_B_B/IDV_B_C/IDV_C/IDV_D/IDV_E, or drop extent_competed_type_codes, set_aside_type_codes, and contract_pricing_type_codes to search assistance awards.',
     },
     {
-      reason: 'invalid_location',
+      reason: 'invalid_federal_account',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'location_filter, filters.place_of_performance_location, or filters.recipient_location names an unknown US state, a county without a state or under an armed-forces code, a county or FIPS-number state under a non-USA country, or parts that place it in different states.',
+      when: 'An effective federal_accounts item is not an AGENCY-MAIN code.',
       retryable: false,
       recovery:
-        "Under country USA (the default) or a US territory code, send state as a postal code (NM) or 2-digit FIPS code (35), and county as 3 digits with that state or as the 5-digit state + county code (35049). Under another country, send state as that country's own 2-letter subdivision code and no county.",
+        'Use a three-digit agency and four-digit main account code, such as 014-1125, from usaspending_search_federal_accounts.',
+    },
+    {
+      reason: 'invalid_recipient_type',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'An effective recipient_types item is not a USAspending business category code.',
+      retryable: false,
+      recovery:
+        'Choose an exact code from the recipient_types field description, such as small_business or nonprofit.',
+    },
+    {
+      reason: 'invalid_location',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'location_filter, filters.place_of_performance_location, or filters.recipient_location names an unknown US state, a short county or district code without a state, a county or district under an armed-forces code, a county, district, or FIPS-number state under a non-USA country, a county and district together, or parts that name different states.',
+      retryable: false,
+      recovery:
+        'Under USA (the default) or a US territory, send state as a postal code (NM) or 2-digit FIPS code (35). Send a short county or district code with its state, or a 5-digit state + county code (35049) or 4-digit state + district code (5307). Choose either county or district. Under another country, send its own 2-letter subdivision code and omit county and district.',
     },
   ],
 
@@ -734,6 +774,12 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
     // value would be silently dropped. When present, the cursor supersedes `page`.
     const hasSortValue = input.last_record_sort_value !== undefined;
     const hasUniqueId = input.last_record_unique_id !== undefined;
+    if (input.subawards && (hasSortValue || hasUniqueId)) {
+      throw ctx.fail(
+        'subaward_cursor_unsupported',
+        'Subaward search uses page numbers because multiple subawards can share the upstream cursor.',
+      );
+    }
     if (hasSortValue !== hasUniqueId) {
       throw ctx.fail(
         'incomplete_cursor',
@@ -745,6 +791,12 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
     // Page-number pagination caps at a 50,000-result offset; fail fast with the cursor
     // recovery path instead of letting the upstream 422 bubble up unclassified.
     if (!usingCursor && input.page * limit > MAX_PAGE_OFFSET) {
+      if (input.subawards) {
+        throw ctx.fail(
+          'subaward_page_window_exceeded',
+          `Requested page ${input.page} at applied limit ${limit} exceeds the ${MAX_PAGE_OFFSET.toLocaleString()}-result subaward window. At this limit, the last reachable page is ${Math.floor(MAX_PAGE_OFFSET / limit)}.`,
+        );
+      }
       throw ctx.fail(
         'pagination_limit_exceeded',
         `${clampNotice ? `${clampNotice} ` : ''}Requested page ${input.page} at limit ${limit} exceeds this endpoint's ${MAX_PAGE_OFFSET.toLocaleString()}-result page-number window.`,
@@ -767,7 +819,29 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
     const awardTypeCodes = f?.award_type_codes?.length
       ? f.award_type_codes
       : input.award_type_codes;
+    let subawardBucket: SubawardCountBucket | undefined;
+    if (input.subawards) {
+      const procurement = awardTypeCodes.some((code) => PROCUREMENT_AWARD_TYPE_CODES.has(code));
+      const assistance = awardTypeCodes.some((code) => ASSISTANCE_AWARD_TYPE_CODES.has(code));
+      if (procurement && assistance) {
+        throw ctx.fail(
+          'subaward_type_class_mismatch',
+          'Subaward search accepts one class of award type codes per call.',
+        );
+      }
+      if (awardTypeCodes.every((code) => PROCUREMENT_AWARD_TYPE_CODES.has(code)))
+        subawardBucket = 'subcontracts';
+      if (awardTypeCodes.every((code) => ASSISTANCE_AWARD_TYPE_CODES.has(code)))
+        subawardBucket = 'subgrants';
+    }
     const recipientName = f?.recipient_name || input.recipient_name;
+    const scoped = resolveAwardScope({
+      federal_accounts: f?.federal_accounts?.length ? f.federal_accounts : input.federal_accounts,
+      recipient_types: f?.recipient_types?.length ? f.recipient_types : input.recipient_types,
+      recipient_name: recipientName,
+    });
+    if ('reason' in scoped) throw ctx.fail(scoped.reason, scoped.message);
+    const { scope } = scoped;
     const mergedNaicsCodes =
       f?.naics_codes && f.naics_codes.length > 0 ? f.naics_codes : input.naics_codes;
     const effective = normalizeEffectiveFilters({
@@ -873,11 +947,24 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
     const groupName = resolveAwardTypeGroup(awardTypeCodes);
     const group: AwardTypeGroup | undefined = groupName ? AWARD_TYPE_GROUPS[groupName] : undefined;
     const isLoan = groupName === 'loans';
-    const sort = input.sort ?? (isLoan ? 'Loan Value' : 'Award Amount');
-    if (group && !group.sorts.includes(sort)) {
+    const sort =
+      input.sort ?? (input.subawards ? 'Sub-Award Amount' : isLoan ? 'Loan Value' : 'Award Amount');
+    if (input.subawards && !SUBAWARD_SORTS.some((choice) => choice === sort)) {
       throw ctx.fail(
         'unsupported_sort',
-        `Sort "${sort}" is not available for ${group.label} (award_type_codes ${awardTypeCodes.join(', ')}). Supported sorts for ${group.label}: ${group.sorts.join(', ')}.`,
+        `Sort "${sort}" is not available for subawards. Supported sorts: ${SUBAWARD_SORTS.join(', ')}.`,
+        {
+          recovery: { hint: 'Choose a listed subaward sort or omit sort to use Sub-Award Amount.' },
+        },
+      );
+    }
+    const primeSort = PRIME_SORTS.find((choice) => choice === sort);
+    if (!input.subawards && (!primeSort || (group && !group.sorts.includes(primeSort)))) {
+      throw ctx.fail(
+        'unsupported_sort',
+        group
+          ? `Sort "${sort}" is not available for ${group.label} (award_type_codes ${awardTypeCodes.join(', ')}). Supported sorts for ${group.label}: ${group.sorts.join(', ')}.`
+          : `Sort "${sort}" is available only in subaward mode.`,
       );
     }
 
@@ -909,7 +996,7 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
         ? await resolveAgencyFilters(svc, names, ctx)
         : { names, notices: [] };
     applyAgencyFilters(filters, agencies.names);
-    if (recipientName) filters.recipient_search_text = [recipientName];
+    applyAwardScope(filters, scope);
     if (naicsCodes?.length) {
       filters.naics_codes = { require: naicsCodes };
     }
@@ -920,6 +1007,88 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
       filters.time_period = [{ start_date: timePeriod.start_date, end_date: timePeriod.end_date }];
     }
     applyLocationFilters(filters, locations);
+
+    const filterEcho = {
+      ...(keywords?.length ? { applied_keyword: keywords.join(', ') } : {}),
+      ...awardScopeEcho(scope),
+      applied_award_type_codes: awardTypeCodes.join(', '),
+      ...agencyFilterEcho(agencies.names),
+      ...(naicsCodes?.length ? { applied_naics_codes: naicsCodes.join(', ') } : {}),
+      ...codeFilterEcho(codes),
+      ...contractFilterEcho(contractCodes),
+      ...locationFilterEcho(locations),
+      ...(timePeriod
+        ? {
+            applied_time_period_start: timePeriod.start_date,
+            applied_time_period_end: timePeriod.end_date,
+          }
+        : {}),
+    };
+    const dateNotice = timePeriod
+      ? filledBoundNotice(timePeriod, filledFields)
+      : NO_DATE_FILTER_NOTICE;
+    const describeFilters = () =>
+      [
+        ...(keywords?.length ? [`keyword="${keywords.join(', ')}"`] : []),
+        ...describeAwardScope(scope),
+        ...describeAgencyFilters(agencies.names),
+        ...describeCodeFilters(codes),
+        ...describeContractFilters(contractCodes),
+        ...describeLocationFilters(locations),
+        `types=${awardTypeCodes.join(',')}`,
+      ].join(', ');
+
+    if (input.subawards) {
+      const {
+        results,
+        page_metadata: rawPage,
+        messages,
+        unavailable,
+        total,
+      } = await readSubawardPage(
+        svc,
+        ctx,
+        { filters, sort, order: input.order, limit, page: input.page },
+        subawardBucket,
+        COUNT_DEADLINE_MS,
+      );
+      const page = rawPage.page;
+      const continuation = subawardContinuation(
+        page,
+        limit,
+        MAX_PAGE_OFFSET,
+        results.length,
+        rawPage.hasNext,
+        total,
+      );
+      const page_metadata = {
+        page,
+        limit,
+        has_next: continuation.hasNext,
+        ...(total !== undefined ? { total } : {}),
+      };
+      ctx.enrich({
+        page,
+        has_next: continuation.hasNext,
+        ...(messages?.length ? { upstream_messages: messages } : {}),
+        ...filterEcho,
+      });
+      if (total !== undefined) ctx.enrich.total(total);
+      if (continuation.truncated) ctx.enrich.truncated({ shown: results.length, cap: limit });
+      const notices = [clampNotice, ...agencies.notices, continuation.guidance, dateNotice];
+      if (results.length === 0) {
+        notices.push(
+          emptyPageNotice(page, limit, total, `No subawards match ${describeFilters()}.`),
+        );
+      }
+      if (unavailable.length > 0) {
+        ctx.enrich({ unavailable_sections: unavailable });
+        notices.push(unavailableNotice(unavailable));
+      }
+      const notice = notices.filter(Boolean).join(' ');
+      if (notice) ctx.enrich.notice(notice);
+      return { results, page_metadata, applied_subawards: true };
+    }
 
     const countDeadlineAt = Date.now() + COUNT_DEADLINE_MS;
     const searchRequest = svc.searchAwards(
@@ -973,7 +1142,11 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
     try {
       data = await searchRequest;
       countResult = await totalLeg;
-      groupCountResult = await settleWithinGrace(groupLeg);
+      groupCountResult = await settleWithinGrace(
+        groupLeg,
+        GROUP_COUNT_GRACE_MS,
+        `The count across award-type groups was still running ${GROUP_COUNT_GRACE_MS / 1000} s after the search and the total count finished, so it was cut.`,
+      );
     } finally {
       sideReads.abort();
     }
@@ -1067,20 +1240,7 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
       page: page_metadata.page,
       has_next: page_metadata.has_next,
       ...(data.messages?.length ? { upstream_messages: data.messages } : {}),
-      ...(keywords?.length ? { applied_keyword: keywords.join(', ') } : {}),
-      ...(recipientName ? { applied_recipient_name: recipientName } : {}),
-      applied_award_type_codes: awardTypeCodes.join(', '),
-      ...agencyFilterEcho(agencies.names),
-      ...(naicsCodes?.length ? { applied_naics_codes: naicsCodes.join(', ') } : {}),
-      ...codeFilterEcho(codes),
-      ...contractFilterEcho(contractCodes),
-      ...locationFilterEcho(locations),
-      ...(timePeriod
-        ? {
-            applied_time_period_start: timePeriod.start_date,
-            applied_time_period_end: timePeriod.end_date,
-          }
-        : {}),
+      ...filterEcho,
     });
 
     if (total !== undefined) ctx.enrich.total(total);
@@ -1103,21 +1263,11 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
       }
       notices.push(guidance);
     }
-    notices.push(timePeriod ? filledBoundNotice(timePeriod, filledFields) : NO_DATE_FILTER_NOTICE);
+    notices.push(dateNotice);
 
     if (results.length === 0) {
-      const filterParts: string[] = [];
       const agencyParts = describeAgencyFilters(agencies.names);
-      if (keywords?.length) filterParts.push(`keyword="${keywords.join(', ')}"`);
-      if (recipientName) filterParts.push(`recipient_name="${recipientName}"`);
-      filterParts.push(...agencyParts);
-      filterParts.push(
-        ...describeCodeFilters(codes),
-        ...describeContractFilters(contractCodes),
-        ...describeLocationFilters(locations),
-      );
-      filterParts.push(`types=${awardTypeCodes.join(',')}`);
-      const filterText = filterParts.join(', ');
+      const filterText = describeFilters();
       notices.push(
         pagedTotal !== undefined
           ? emptyPageNotice(page, limit, pagedTotal, `No awards match ${filterText}.`)
@@ -1139,12 +1289,19 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
     return {
       results,
       page_metadata,
+      ...(input.subawards === false ? { applied_subawards: false } : {}),
       ...(matchesByGroup ? { matches_by_group: matchesByGroup } : {}),
     };
   },
 
   format: (result) => {
-    const lines: string[] = ['## Federal Award Search Results'];
+    const subawards = result.applied_subawards === true;
+    const lines: string[] = [
+      subawards ? '## Federal Subaward Search Results' : '## Federal Award Search Results',
+    ];
+    if (result.applied_subawards !== undefined) {
+      lines.push(`\n**applied_subawards:** ${result.applied_subawards}`);
+    }
     const { total } = result.page_metadata;
     lines.push(
       `\n**Results:** ${result.results.length} | **Page:** ${result.page_metadata.page}${total !== undefined ? ` | **Total matches:** ${total.toLocaleString()}` : ''} | **Per page:** ${result.page_metadata.limit} | **Has next:** ${result.page_metadata.has_next ? 'Yes' : 'No'}`,
@@ -1158,8 +1315,9 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
     for (const r of result.results) {
       lines.push('');
       lines.push(
-        `### ${escapeMarkdownInline(r.recipient_name ?? r.award_id ?? r.generated_internal_id ?? 'Unknown')}`,
+        `### ${escapeMarkdownInline(r.recipient_name ?? r.subaward_id ?? r.award_id ?? r.generated_internal_id ?? 'Unknown')}`,
       );
+      lines.push(...formatSubawardRow(r));
       if (r.award_id) lines.push(`**Award ID:** ${escapeMarkdownInline(r.award_id)}`);
       if (r.generated_internal_id)
         lines.push(
@@ -1199,15 +1357,15 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
       }
     }
     if (result.page_metadata.has_next) {
-      lines.push('');
       if (
         result.page_metadata.last_record_sort_value !== undefined &&
         result.page_metadata.last_record_unique_id !== undefined
       ) {
         lines.push(
+          '',
           `**Next-page cursor:** last_record_sort_value=${escapeMarkdownInline(result.page_metadata.last_record_sort_value)}, last_record_unique_id=${escapeMarkdownInline(String(result.page_metadata.last_record_unique_id))} — pass both to page past the ${MAX_PAGE_OFFSET.toLocaleString()}-result limit.`,
         );
-      } else {
+      } else if (!subawards) {
         // The cursor is withheld both past the CURSOR_WINDOW_OFFSET boundary and on a
         // final page (the "None"/null sentinels), so this branch must not attribute its
         // absence to the boundary — it fires on any exactly-full last page too. And at
@@ -1219,6 +1377,7 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
             ? ` — ${(total - result.page_metadata.page * result.page_metadata.limit).toLocaleString()} matching awards lie past it`
             : '';
         lines.push(
+          '',
           nextPage * result.page_metadata.limit > MAX_PAGE_OFFSET
             ? `**No further pages reachable:** this page sits at the ${MAX_PAGE_OFFSET.toLocaleString()}-result page-number cap and no keyset cursor was returned, so nothing beyond it can be read${beyond}. Narrow the filters to bring the result set inside the window.`
             : `**Next page:** request page ${nextPage}. No keyset cursor was returned for this page — the endpoint withholds the pair on a final page and on every page past a ${CURSOR_WINDOW_OFFSET.toLocaleString()}-result offset, so continue by page number; a short or empty page marks the true end.`,

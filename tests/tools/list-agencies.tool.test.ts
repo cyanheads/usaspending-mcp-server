@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { listAgenciesTool } from '@/mcp-server/tools/definitions/list-agencies.tool.js';
 import { advertisedProperty, loadWithClampLimits } from '../helpers/clamp-mode.js';
 import { markdownText } from '../helpers/markdown-text.js';
+import { renderedContentText } from '../helpers/tool-result.js';
 
 const mockListAgencies = vi.fn();
 
@@ -275,5 +276,59 @@ describe('listAgenciesTool', () => {
     expect(text).toContain('097');
     expect(text).toContain('department-of-defense');
     expect(text).toContain('800,000,000,000');
+  });
+
+  describe('exhausted pages (#146)', () => {
+    it('emits past-the-end notice on both surfaces when limit is supplied and page is past the total', async () => {
+      const rows = Array.from({ length: 111 }, (_, i) => ({
+        agency_name: `Agency ${i + 1}`,
+        toptier_code: String(i + 1).padStart(3, '0'),
+      }));
+      mockListAgencies.mockResolvedValueOnce({ results: rows });
+
+      const result = await runToolContract(listAgenciesTool, { limit: 5, page: 99 });
+
+      expect(result.isError).toBeFalsy();
+      const expectedNotice =
+        'Page 99 is past the end of the 111 matching results. Request an earlier page with the same filters.';
+      expect(result.structuredContent).toMatchObject({
+        results: [],
+        total: 111,
+        has_next: false,
+        agency_count: 0,
+        totalCount: 111,
+        notice: expectedNotice,
+      });
+      expect(renderedContentText(result)).toContain(expectedNotice);
+    });
+
+    it('emits no notice on a non-empty paginated page or when limit is omitted', async () => {
+      const rows = Array.from({ length: 4 }, (_, i) => ({
+        agency_name: `Agency ${i + 1}`,
+        toptier_code: `00${i + 1}`,
+      }));
+
+      mockListAgencies.mockResolvedValueOnce({ results: rows });
+      const exactLast = await runToolContract(listAgenciesTool, { limit: 2, page: 2 });
+      expect(exactLast.structuredContent).not.toHaveProperty('notice');
+
+      mockListAgencies.mockResolvedValueOnce({ results: rows });
+      const unpaged = await runToolContract(listAgenciesTool, { page: 99 });
+      expect(unpaged.structuredContent).not.toHaveProperty('notice');
+
+      mockListAgencies.mockResolvedValueOnce({ results: [] });
+      const emptyUnpaged = await runToolContract(listAgenciesTool, {});
+      expect(emptyUnpaged.structuredContent).not.toHaveProperty('notice');
+    });
+
+    it('emits a zero-total notice when limit is supplied against an empty directory', async () => {
+      mockListAgencies.mockResolvedValueOnce({ results: [] });
+
+      const result = await runToolContract(listAgenciesTool, { limit: 10, page: 1 });
+
+      const expectedNotice = 'No federal agencies were returned by USAspending.';
+      expect((result.structuredContent as { notice?: string }).notice).toBe(expectedNotice);
+      expect(renderedContentText(result)).toContain(expectedNotice);
+    });
   });
 });

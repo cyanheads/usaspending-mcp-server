@@ -8,8 +8,9 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline, markdownLink } from '@cyanheads/mcp-ts-core/utils';
 import type { RawBudgetaryResources } from '@/services/usaspending/types.js';
 import { getUSASpendingService } from '@/services/usaspending/usaspending-service.js';
+import { normalizeAgencyCode } from './agency-filters.js';
 import { formatCurrency } from './formatting.js';
-import { formatPaginationLine } from './pagination.js';
+import { emptyPageNotice, formatPaginationLine } from './pagination.js';
 import {
   renderUnavailableSections,
   settleSection,
@@ -231,7 +232,7 @@ export const getAgencyTool = tool('usaspending_get_agency', {
       .string()
       .optional()
       .describe(
-        'How to page for more sub-agencies when the breakdown is truncated, and which sections failed to load and whether a retry may recover them. Absent when neither applies.',
+        'How to page for more sub-agencies when the breakdown is truncated, empty-page guidance when a sub-agency page is past the end, and which sections failed to load and whether a retry may recover them. Absent when none apply.',
       ),
   },
 
@@ -282,25 +283,20 @@ export const getAgencyTool = tool('usaspending_get_agency', {
   ],
 
   async handler(input, ctx) {
-    if (!input.toptier_code?.trim() && !input.agency_slug?.trim()) {
+    let toptierCode = normalizeAgencyCode(input.toptier_code);
+    const agencySlug = input.agency_slug?.trim();
+    if (!toptierCode && !agencySlug) {
       throw ctx.fail('missing_input', 'Either toptier_code or agency_slug is required');
     }
-    if (input.toptier_code?.trim() && input.agency_slug?.trim()) {
+    if (toptierCode && agencySlug) {
       throw ctx.fail('conflicting_input', 'Received both toptier_code and agency_slug');
     }
 
     const svc = getUSASpendingService();
-    let toptierCode = input.toptier_code?.trim();
-    if (
-      toptierCode &&
-      toptierCode.length <= 2 &&
-      [...toptierCode].every((c) => c >= '0' && c <= '9')
-    )
-      toptierCode = toptierCode.padStart(3, '0');
 
     // Resolve slug → toptier_code if needed
-    if (!toptierCode && input.agency_slug?.trim()) {
-      const slug = input.agency_slug.trim().toLowerCase();
+    if (!toptierCode && agencySlug) {
+      const slug = agencySlug.toLowerCase();
       ctx.log.info('usaspending_get_agency resolving slug', { slug });
       const agencies = await svc.listAgencies({}, ctx);
       const match = (agencies.results ?? []).find(
@@ -442,6 +438,7 @@ export const getAgencyTool = tool('usaspending_get_agency', {
      */
     const subHasNext = subMeta.hasNext ?? false;
     const subTotal = typeof subMeta.total === 'number' ? subMeta.total : undefined;
+    const subLimit = subMeta.limit ?? SUB_AGENCY_PAGE_LIMIT;
 
     // `ctx.enrich.notice` is last-wins, so every notice source is composed into one string.
     const notices: string[] = [];
@@ -454,6 +451,13 @@ export const getAgencyTool = tool('usaspending_get_agency', {
       if (subHasNext) {
         notices.push(
           `Showing sub-agency page ${subPage}${subTotal !== undefined ? ` of ${subTotal} total` : ''}. Call again with page=${subPage + 1} for more sub-agencies.`,
+        );
+      } else if (
+        subAgencies.length === 0 &&
+        (subPage > 1 || (subTotal !== undefined && subTotal > 0))
+      ) {
+        notices.push(
+          emptyPageNotice(subPage, subLimit, subTotal, `No sub-agencies found for agency ${code}.`),
         );
       }
     }
@@ -491,13 +495,13 @@ export const getAgencyTool = tool('usaspending_get_agency', {
           : {}),
       ...(subAgencies.length > 0 ? { sub_agencies: subAgencies } : {}),
       ...(subYear !== undefined ? { sub_agency_fiscal_year: subYear } : {}),
-      ...(subAgencies.length > 0
+      ...(subAgenciesData
         ? {
             sub_agency_page_metadata: {
               ...(subTotal !== undefined ? { total: subTotal } : {}),
               page: subPage,
               has_next: subHasNext,
-              limit: subMeta.limit ?? SUB_AGENCY_PAGE_LIMIT,
+              limit: subLimit,
             },
           }
         : {}),

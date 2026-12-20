@@ -9,7 +9,7 @@ import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { getUSASpendingService } from '@/services/usaspending/usaspending-service.js';
 import { countLimit, LimitClampSchema, limitClampTrailer } from './count-limit.js';
 import { formatCurrency } from './formatting.js';
-import { formatPaginationLine } from './pagination.js';
+import { emptyPageNotice, formatPaginationLine } from './pagination.js';
 
 /** The `subawards/` page maximum. */
 const LIMIT = countLimit({ tool: 'usaspending_get_award_subawards', default: 10, cap: 100 });
@@ -74,7 +74,7 @@ export const getAwardSubawardsTool = tool('usaspending_get_award_subawards', {
       .string()
       .optional()
       .describe(
-        'A reduced limit, and guidance when no subawards were returned — suggests checking subaward_count from usaspending_get_award first. Absent when neither applies.',
+        'A reduced limit, and empty-page guidance (on page 1 without a total, suggests checking subaward_count from usaspending_get_award). Absent when neither applies.',
       ),
   },
 
@@ -140,7 +140,8 @@ export const getAwardSubawardsTool = tool('usaspending_get_award_subawards', {
      */
     const hasNext = pageMeta.hasNext ?? false;
     const currentPage = pageMeta.page ?? input.page;
-    if (typeof pageMeta.total === 'number') ctx.enrich.total(pageMeta.total);
+    const total = typeof pageMeta.total === 'number' ? pageMeta.total : undefined;
+    if (total !== undefined) ctx.enrich.total(total);
     ctx.enrich({
       prime_award_id: input.award_id,
       current_page: currentPage,
@@ -149,9 +150,13 @@ export const getAwardSubawardsTool = tool('usaspending_get_award_subawards', {
 
     const notices = limit.notice ? [limit.notice] : [];
     if (results.length === 0) {
-      notices.push(
-        `No subawards found for award ${input.award_id}. Check subaward_count from usaspending_get_award to confirm sub-records exist before querying.`,
-      );
+      const zeroNotice = `No subawards found for award ${input.award_id}. Check subaward_count from usaspending_get_award to confirm sub-records exist before querying.`;
+      notices.push(emptyPageNotice(currentPage, limit.applied, total, zeroNotice));
+      if (total === undefined && currentPage === 1) {
+        notices.push(
+          `Check subaward_count from usaspending_get_award for award ${input.award_id} to confirm sub-records exist before querying.`,
+        );
+      }
     }
     if (notices.length) ctx.enrich.notice(notices.join(' '));
 
@@ -161,7 +166,7 @@ export const getAwardSubawardsTool = tool('usaspending_get_award_subawards', {
       page_metadata: {
         has_next: hasNext,
         page: currentPage,
-        ...(typeof pageMeta.total === 'number' ? { total: pageMeta.total } : {}),
+        ...(total !== undefined ? { total } : {}),
         limit: limit.applied,
       },
     };

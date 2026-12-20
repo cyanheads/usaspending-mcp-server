@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getAwardSubawardsTool } from '@/mcp-server/tools/definitions/get-award-subawards.tool.js';
 import { advertisedProperty, loadWithClampLimits } from '../helpers/clamp-mode.js';
 import { markdownText } from '../helpers/markdown-text.js';
+import { renderedContentText } from '../helpers/tool-result.js';
 
 const mockGetAwardSubawards = vi.fn();
 
@@ -228,5 +229,83 @@ describe('getAwardSubawardsTool', () => {
     const text = (getAwardSubawardsTool.format!(output)[0] as { text: string }).text;
     expect(text).toContain('**Total items:** ~45');
     expect(text).not.toContain(' of ~');
+  });
+
+  describe('exhausted pages (#146)', () => {
+    it('emits a page-only notice on empty page 2+ without claiming zero subawards', async () => {
+      mockGetAwardSubawards.mockResolvedValueOnce({
+        results: [],
+        page_metadata: { page: 99, next: null, previous: 98, hasNext: false, hasPrevious: true },
+      });
+
+      const result = await runToolContract(getAwardSubawardsTool, {
+        award_id: 'CONT_AWD_N0001917C0015_9700_-NONE-_-NONE-',
+        page: 99,
+      });
+
+      expect(result.isError).toBeFalsy();
+      const expectedNotice =
+        'Page 99 returned no results. The API did not supply a total match count.';
+      const notice = (result.structuredContent as { notice?: string }).notice;
+      expect(notice).toBe(expectedNotice);
+      expect(notice).not.toContain('No subawards found');
+      expect(notice).not.toContain('subaward_count');
+      expect(renderedContentText(result)).toContain(expectedNotice);
+    });
+
+    it('appends the subaward_count discovery hint on empty page 1 when total is omitted', async () => {
+      mockGetAwardSubawards.mockResolvedValueOnce({
+        results: [],
+        page_metadata: { page: 1, hasNext: false, hasPrevious: false },
+      });
+
+      const result = await runToolContract(getAwardSubawardsTool, {
+        award_id: 'CONT_AWD_NO_SUBS',
+        page: 1,
+      });
+
+      const notice = (result.structuredContent as { notice?: string }).notice;
+      expect(notice).toContain(
+        'Page 1 returned no results. The API did not supply a total match count.',
+      );
+      expect(notice).toContain('subaward_count');
+      expect(notice).toContain('CONT_AWD_NO_SUBS');
+      expect(notice).not.toContain('No subawards found');
+      expect(renderedContentText(result)).toContain('subaward_count');
+    });
+
+    it('reports past-the-end when upstream supplies a positive total', async () => {
+      mockGetAwardSubawards.mockResolvedValueOnce({
+        results: [],
+        page_metadata: { page: 2, total: 5, limit: 10, hasNext: false, hasPrevious: true },
+      });
+
+      const result = await runToolContract(getAwardSubawardsTool, {
+        award_id: 'CONT_AWD_PRIME',
+        page: 2,
+      });
+
+      const expectedNotice =
+        'Page 2 is past the end of the 5 matching results. Request an earlier page with the same filters.';
+      expect((result.structuredContent as { notice?: string }).notice).toBe(expectedNotice);
+      expect(renderedContentText(result)).toContain(expectedNotice);
+    });
+
+    it('composes limit clamp with page-only notice on exhausted page 2+', async () => {
+      mockGetAwardSubawards.mockResolvedValueOnce({
+        results: [],
+        page_metadata: { page: 99, hasNext: false, hasPrevious: true },
+      });
+
+      const result = await runToolContract(getAwardSubawardsTool, {
+        award_id: 'CONT_AWD_PRIME',
+        limit: 500,
+        page: 99,
+      });
+
+      expect((result.structuredContent as { notice?: string }).notice).toBe(
+        'limit 500 exceeds the per-call maximum of 100; this call used limit 100. Page 99 returned no results. The API did not supply a total match count.',
+      );
+    });
   });
 });

@@ -10,10 +10,11 @@ import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { getUSASpendingService } from '@/services/usaspending/usaspending-service.js';
 import { countLimit, LimitClampSchema, limitClampTrailer } from './count-limit.js';
 import { formatCurrency } from './formatting.js';
-import { resolveHasNext } from './pagination.js';
+import { emptyPageNotice, resolveHasNext } from './pagination.js';
 
 /** The `idvs/awards/` page maximum. */
 const LIMIT = countLimit({ tool: 'usaspending_get_idv_awards', default: 10, cap: 100 });
+const IDV_AWARD_TYPES = ['child_awards', 'child_idvs', 'grandchild_awards'] as const;
 
 export const getIdvAwardsTool = tool('usaspending_get_idv_awards', {
   title: 'Get IDV Child Awards',
@@ -29,7 +30,7 @@ export const getIdvAwardsTool = tool('usaspending_get_idv_awards', {
         'Parent IDV generated_unique_award_id (e.g., CONT_IDV_NNK14MA74C_8000) — use generated_internal_id from usaspending_search_awards or generated_unique_award_id from usaspending_get_award',
       ),
     type: z
-      .enum(['child_awards', 'child_idvs', 'grandchild_awards'])
+      .enum(IDV_AWARD_TYPES)
       .default('child_awards')
       .describe(
         'Type of child awards to list: child_awards = task/delivery orders, child_idvs = sub-IDVs, grandchild_awards = orders under sub-IDVs',
@@ -130,7 +131,7 @@ export const getIdvAwardsTool = tool('usaspending_get_idv_awards', {
       .string()
       .optional()
       .describe(
-        'A reduced limit; how to continue when truncated, or a recovery hint when results are empty — the award may have no children of the requested type. Absent otherwise.',
+        'A reduced limit; how to continue when truncated, or empty-page guidance (on page 1, suggests verifying the award_id and trying the other child award types). Absent otherwise.',
       ),
   },
 
@@ -241,9 +242,17 @@ export const getIdvAwardsTool = tool('usaspending_get_idv_awards', {
 
     const notices = limit.notice ? [limit.notice] : [];
     if (results.length === 0) {
+      const otherTypes = IDV_AWARD_TYPES.filter((t) => t !== input.type);
+      const discoveryHint = `Verify "${input.award_id}" is a valid IDV, or try type="${otherTypes[0]}" or type="${otherTypes[1]}".`;
       notices.push(
-        `No child awards of type "${input.type}" found for IDV "${input.award_id}". Verify the award_id is a valid IDV and try type="child_idvs" if looking for sub-IDVs.`,
+        emptyPageNotice(
+          currentPage,
+          limit.applied,
+          undefined,
+          `No child awards of type "${input.type}" found for IDV "${input.award_id}". ${discoveryHint}`,
+        ),
       );
+      if (currentPage === 1) notices.push(discoveryHint);
     } else if (rawHasNext) {
       notices.push(
         `More child awards remain beyond this page. Request the next page to continue; an empty or short page marks the end.${limit.applied < LIMIT.cap ? ` Raise limit up to ${LIMIT.cap} for fewer round-trips.` : ''}`,

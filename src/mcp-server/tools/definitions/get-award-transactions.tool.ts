@@ -10,7 +10,7 @@ import { getUSASpendingService } from '@/services/usaspending/usaspending-servic
 import { countLimit, LimitClampSchema, limitClampTrailer } from './count-limit.js';
 import { AWARD_TYPE_CODES } from './filters.js';
 import { formatCurrency } from './formatting.js';
-import { formatPaginationLine } from './pagination.js';
+import { emptyPageNotice, formatPaginationLine } from './pagination.js';
 
 /** The `transactions/` page maximum: upstream answers `limit` 5,001 with HTTP 422. */
 const LIMIT = countLimit({ tool: 'usaspending_get_award_transactions', default: 10, cap: 5000 });
@@ -95,7 +95,7 @@ export const getAwardTransactionsTool = tool('usaspending_get_award_transactions
       .string()
       .optional()
       .describe(
-        'A reduced limit, and guidance when no transactions were returned — helps confirm the award_id is a valid generated_internal_id. Absent when neither applies.',
+        'A reduced limit, and empty-page guidance (on page 1 without a total, suggests verifying the award_id is a valid generated_internal_id). Absent when neither applies.',
       ),
   },
 
@@ -182,7 +182,8 @@ export const getAwardTransactionsTool = tool('usaspending_get_award_transactions
      */
     const hasNext = pageMeta.hasNext ?? false;
     const currentPage = pageMeta.page ?? input.page;
-    if (typeof pageMeta.total === 'number') ctx.enrich.total(pageMeta.total);
+    const total = typeof pageMeta.total === 'number' ? pageMeta.total : undefined;
+    if (total !== undefined) ctx.enrich.total(total);
     ctx.enrich({
       queried_award_id: input.award_id,
       current_page: currentPage,
@@ -191,9 +192,13 @@ export const getAwardTransactionsTool = tool('usaspending_get_award_transactions
 
     const notices = limit.notice ? [limit.notice] : [];
     if (results.length === 0) {
-      notices.push(
-        `No transactions found for award ${input.award_id}. Verify the award_id is a valid generated_internal_id from usaspending_search_awards; an invalid ID or a page past the last returns no transactions.`,
-      );
+      const zeroNotice = `No transactions found for award ${input.award_id}. Verify the award_id is a valid generated_internal_id from usaspending_search_awards.`;
+      notices.push(emptyPageNotice(currentPage, limit.applied, total, zeroNotice));
+      if (total === undefined && currentPage === 1) {
+        notices.push(
+          `Verify award_id ${input.award_id} is a valid generated_internal_id from usaspending_search_awards.`,
+        );
+      }
     }
     if (notices.length) ctx.enrich.notice(notices.join(' '));
 
@@ -203,7 +208,7 @@ export const getAwardTransactionsTool = tool('usaspending_get_award_transactions
       page_metadata: {
         has_next: hasNext,
         page: currentPage,
-        ...(typeof pageMeta.total === 'number' ? { total: pageMeta.total } : {}),
+        ...(total !== undefined ? { total } : {}),
         limit: limit.applied,
       },
     };

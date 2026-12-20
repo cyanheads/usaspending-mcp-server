@@ -7,10 +7,11 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { getUSASpendingService } from '@/services/usaspending/usaspending-service.js';
+import { normalizeAgencyCode } from './agency-filters.js';
 import { countLimit, LimitClampSchema, limitClampTrailer } from './count-limit.js';
 import { accountFiscalYearSchema, normalizeAccountFiscalYear } from './fiscal-year.js';
 import { formatCurrency } from './formatting.js';
-import { formatPaginationLine } from './pagination.js';
+import { emptyPageNotice, formatPaginationLine } from './pagination.js';
 
 /** The `federal_accounts/` page maximum. */
 const LIMIT = countLimit({ tool: 'usaspending_search_federal_accounts', default: 10, cap: 100 });
@@ -31,7 +32,7 @@ export const searchFederalAccountsTool = tool('usaspending_search_federal_accoun
       .string()
       .optional()
       .describe(
-        'Directory toptier_code from usaspending_list_agencies (e.g., "097" for Defense, "1601" for Labor). This differs from the account-prefix agency_identifier returned in account rows (e.g., "016" for Labor).',
+        'Directory toptier_code from usaspending_list_agencies (e.g., "097" for Defense, "1601" for Labor). One/two-digit numeric values are zero-padded to three digits ("80" becomes "080"); three/four-digit codes are preserved, and blank values are treated as unset. This differs from the account-prefix agency_identifier returned in account rows (e.g., "016" for Labor).',
       ),
     sort_field: z
       .enum(['account_name', 'account_number', 'budgetary_resources', 'managing_agency'])
@@ -104,7 +105,7 @@ export const searchFederalAccountsTool = tool('usaspending_search_federal_accoun
       .string()
       .optional()
       .describe(
-        'A reduced limit, and a recovery hint when results are empty — echoes applied filters and suggests how to broaden. Absent when neither applies.',
+        'A reduced limit, and empty-page guidance — directs callers to an earlier page when past a positive total, or echoes applied filters and suggests broadening when zero accounts match. Absent when neither applies.',
       ),
   },
 
@@ -133,9 +134,11 @@ export const searchFederalAccountsTool = tool('usaspending_search_federal_accoun
   ],
 
   async handler(input, ctx) {
+    const keyword = input.keyword?.trim() || undefined;
+    const agencyIdentifier = normalizeAgencyCode(input.agency_identifier);
     ctx.log.info('usaspending_search_federal_accounts', {
-      keyword: input.keyword,
-      agency_identifier: input.agency_identifier,
+      keyword,
+      agency_identifier: agencyIdentifier,
       page: input.page,
     });
     const limit = LIMIT.apply(ctx, 'limit', input.limit);
@@ -146,10 +149,10 @@ export const searchFederalAccountsTool = tool('usaspending_search_federal_accoun
       page: input.page,
       limit: limit.applied,
     };
-    if (input.keyword) body.keyword = input.keyword;
-    if (input.agency_identifier || typeof input.fiscal_year === 'number') {
+    if (keyword) body.keyword = keyword;
+    if (agencyIdentifier || typeof input.fiscal_year === 'number') {
       body.filters = {
-        ...(input.agency_identifier ? { agency_identifier: input.agency_identifier } : {}),
+        ...(agencyIdentifier ? { agency_identifier: agencyIdentifier } : {}),
         ...(typeof input.fiscal_year === 'number' ? { fy: String(input.fiscal_year) } : {}),
       };
     }
@@ -191,13 +194,17 @@ export const searchFederalAccountsTool = tool('usaspending_search_federal_accoun
     const notices = limit.notice ? [limit.notice] : [];
     if (results.length === 0) {
       const filterParts: string[] = [];
-      if (input.keyword) filterParts.push(`keyword="${input.keyword}"`);
-      if (input.agency_identifier)
-        filterParts.push(`agency_identifier="${input.agency_identifier}"`);
+      if (keyword) filterParts.push(`keyword="${keyword}"`);
+      if (agencyIdentifier) filterParts.push(`agency_identifier="${agencyIdentifier}"`);
       notices.push(
-        filterParts.length > 0
-          ? `No federal accounts matched: ${filterParts.join(', ')}. Try removing filters or using a broader keyword.`
-          : 'No federal accounts matched. Try a different keyword or agency identifier.',
+        emptyPageNotice(
+          currentPage,
+          limit.applied,
+          total,
+          filterParts.length > 0
+            ? `No federal accounts matched: ${filterParts.join(', ')}. Try removing filters or using a broader keyword.`
+            : 'No federal accounts matched. Try a different keyword or agency identifier.',
+        ),
       );
     }
     if (notices.length) ctx.enrich.notice(notices.join(' '));

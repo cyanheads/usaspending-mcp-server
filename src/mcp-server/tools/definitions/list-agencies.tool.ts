@@ -9,6 +9,7 @@ import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { getUSASpendingService } from '@/services/usaspending/usaspending-service.js';
 import { countInput } from './count-limit.js';
 import { formatCurrency } from './formatting.js';
+import { emptyPageNotice } from './pagination.js';
 
 export const listAgenciesTool = tool('usaspending_list_agencies', {
   title: 'List Federal Agencies',
@@ -90,6 +91,16 @@ export const listAgenciesTool = tool('usaspending_list_agencies', {
     totalCount: z
       .number()
       .describe('Total number of agencies in the full directory before pagination'),
+    notice: z
+      .string()
+      .optional()
+      .describe(
+        'Empty-page guidance when limit is supplied and the requested page has no agencies. Absent otherwise.',
+      ),
+  },
+
+  enrichmentTrailer: {
+    notice: { render: (notice) => (notice ? `> ${escapeMarkdownInline(notice)}` : '') },
   },
 
   errors: [
@@ -130,11 +141,22 @@ export const listAgenciesTool = tool('usaspending_list_agencies', {
       ...(typeof a.obligated_amount === 'number' ? { obligated_amount: a.obligated_amount } : {}),
       ...(typeof a.outlay_amount === 'number' ? { outlay_amount: a.outlay_amount } : {}),
     }));
-    const offset = input.limit === undefined ? 0 : ((input.page ?? 1) - 1) * input.limit;
+    const page = input.page ?? 1;
+    const offset = input.limit === undefined ? 0 : (page - 1) * input.limit;
     const pageResults =
       input.limit === undefined ? results : results.slice(offset, offset + input.limit);
     ctx.enrich.total(results.length);
     ctx.enrich({ agency_count: pageResults.length });
+    if (input.limit !== undefined && pageResults.length === 0) {
+      ctx.enrich.notice(
+        emptyPageNotice(
+          page,
+          input.limit,
+          results.length,
+          'No federal agencies were returned by USAspending.',
+        ),
+      );
+    }
     return {
       results: pageResults,
       total: results.length,

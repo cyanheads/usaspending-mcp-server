@@ -8,6 +8,7 @@ import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getAgencyTool } from '@/mcp-server/tools/definitions/get-agency.tool.js';
+import { contentText } from '../helpers/tool-result.js';
 
 const mockGetAgency = vi.fn();
 const mockGetAgencyDefCodes = vi.fn(async (_code: string, fiscal_year: number) => ({
@@ -286,7 +287,7 @@ describe('getAgencyTool', () => {
     const structured = (result: Awaited<ReturnType<typeof runToolContract>>) =>
       result.structuredContent as Record<string, unknown>;
 
-    it('keeps an exhausted sub-agency page a plain success with nothing unavailable', async () => {
+    it('keeps an exhausted sub-agency page a plain success with metadata, past-the-end notice, and nothing unavailable', async () => {
       mockGetAgency.mockResolvedValueOnce(agencyFixture);
       mockGetAgencySubAgencies.mockResolvedValueOnce({
         results: [],
@@ -300,8 +301,21 @@ describe('getAgencyTool', () => {
       expect(sc.sub_agency_page).toBe(50);
       expect(sc.has_more_sub_agencies).toBe(false);
       expect(sc.sub_agency_total).toBe(3);
+      expect(sc.sub_agency_page_metadata).toEqual({
+        total: 3,
+        page: 50,
+        has_next: false,
+        limit: 10,
+      });
       expect(sc).not.toHaveProperty('unavailable_sections');
-      expect(sc).not.toHaveProperty('notice');
+      const expectedNotice =
+        'Page 50 is past the end of the 3 matching results. Request an earlier page with the same filters.';
+      expect(sc.notice).toBe(expectedNotice);
+      expect(textOf(result)).toContain('### Sub-Agency Breakdown');
+      expect(textOf(result)).toContain(
+        '**Page:** 50 | **Total items:** ~3 | **Per page:** 10 | **Has next:** No',
+      );
+      expect(textOf(result)).toContain(expectedNotice);
       expect(sc.budgetary_resources_amount).toBe(2_098_732_693_771);
     });
 
@@ -1007,5 +1021,135 @@ describe('getAgencyTool', () => {
     expect(text).toContain('Army');
     expect(text).toContain('Has next:');
     expect(text).toContain('CARES Act');
+  });
+
+  describe('exhausted sub-agency pages and code normalization (#146, #149)', () => {
+    const structured = (result: Awaited<ReturnType<typeof runToolContract>>) =>
+      result.structuredContent as Record<string, unknown>;
+
+    it.each([
+      [' 80 ', '080'],
+      [' 7 ', '007'],
+      [' 1601 ', '1601'],
+      [' abc ', 'abc'],
+    ])('trims and normalizes toptier_code %j to %j', async (rawCode, expected) => {
+      mockGetAgency.mockResolvedValueOnce(agencyFixture);
+      mockGetAgencySubAgencies.mockResolvedValueOnce(subAgenciesFixture);
+
+      const result = await runToolContract(getAgencyTool, { toptier_code: rawCode });
+
+      expect(result.isError).toBeFalsy();
+      expect(mockGetAgency.mock.lastCall?.[0]).toBe(expected);
+      expect(structured(result).toptier_code).toBe(expected);
+    });
+
+    it('emits sub_agency_page_metadata and past-the-end notice for live NASA page-99 capture', async () => {
+      mockGetAgency.mockResolvedValueOnce({ ...agencyFixture, name: 'NASA', abbreviation: 'NASA' });
+      mockGetAgencySubAgencies.mockResolvedValueOnce({
+        toptier_code: '080',
+        fiscal_year: 2027,
+        page_metadata: {
+          page: 99,
+          total: 1,
+          limit: 10,
+          next: null,
+          previous: null,
+          hasNext: false,
+          hasPrevious: false,
+        },
+        results: [],
+        messages: [],
+      });
+
+      const result = await runToolContract(getAgencyTool, { toptier_code: '080', page: 99 });
+
+      expect(result.isError).toBeFalsy();
+      const sc = structured(result);
+      expect(sc.sub_agency_page_metadata).toEqual({
+        total: 1,
+        page: 99,
+        has_next: false,
+        limit: 10,
+      });
+      expect(sc).not.toHaveProperty('unavailable_sections');
+      const expectedNotice =
+        'Page 99 is past the end of the 1 matching results. Request an earlier page with the same filters.';
+      expect(sc.notice).toBe(expectedNotice);
+      const text = contentText(result);
+      expect(text).toContain(
+        '**Page:** 99 | **Total items:** ~1 | **Per page:** 10 | **Has next:** No',
+      );
+      expect(text).toContain(expectedNotice);
+    });
+
+    it('composes past-the-end sub-agency notice with unavailable_sections notice', async () => {
+      mockGetAgency.mockResolvedValueOnce(agencyFixture);
+      mockGetAgencyBudgetaryResources.mockRejectedValueOnce(
+        new McpError(JsonRpcErrorCode.ServiceUnavailable, 'Fetch failed. Status: 503', {
+          reason: 'api_unavailable',
+          retryable: true,
+        }),
+      );
+      mockGetAgencySubAgencies.mockResolvedValueOnce({
+        results: [],
+        page_metadata: { page: 99, total: 1, limit: 10, hasNext: false },
+      });
+
+      const result = await runToolContract(getAgencyTool, { toptier_code: '080', page: 99 });
+
+      const sc = structured(result);
+      expect(sc.sub_agency_page_metadata).toEqual({
+        total: 1,
+        page: 99,
+        has_next: false,
+        limit: 10,
+      });
+      expect(sc.unavailable_sections).toEqual([
+        expect.objectContaining({ section: 'budgetary_resources', reason: 'api_unavailable' }),
+      ]);
+      expect(sc.notice).toContain('Page 99 is past the end of the 1 matching results.');
+      expect(sc.notice).toContain('budgetary_resources');
+      const text = contentText(result);
+      expect(text).toContain('Page 99 is past the end of the 1 matching results.');
+      expect(text).toContain('budgetary_resources');
+    });
+
+    it('emits empty-page notice on page > 1 when sub-agency total is omitted', async () => {
+      mockGetAgency.mockResolvedValueOnce(agencyFixture);
+      mockGetAgencySubAgencies.mockResolvedValueOnce({
+        results: [],
+        page_metadata: { page: 2, limit: 10, hasNext: false },
+      });
+
+      const result = await runToolContract(getAgencyTool, { toptier_code: '080', page: 2 });
+
+      const sc = structured(result);
+      expect(sc.sub_agency_page_metadata).toEqual({ page: 2, has_next: false, limit: 10 });
+      expect(sc.notice).toBe(
+        'Page 2 returned no results. The API did not supply a total match count.',
+      );
+      expect(contentText(result)).toContain(
+        'Page 2 returned no results. The API did not supply a total match count.',
+      );
+    });
+
+    it('emits sub_agency_page_metadata without a notice on page 1 when an agency has zero sub-agencies', async () => {
+      mockGetAgency.mockResolvedValueOnce(agencyFixture);
+      mockGetAgencySubAgencies.mockResolvedValueOnce({
+        results: [],
+        page_metadata: { page: 1, total: 0, limit: 10, hasNext: false },
+      });
+
+      const result = await runToolContract(getAgencyTool, { toptier_code: '080', page: 1 });
+
+      const sc = structured(result);
+      expect(sc.sub_agency_page_metadata).toEqual({
+        total: 0,
+        page: 1,
+        has_next: false,
+        limit: 10,
+      });
+      expect(sc).not.toHaveProperty('notice');
+    });
   });
 });

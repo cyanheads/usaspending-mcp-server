@@ -9,6 +9,19 @@ import type { USASpendingService } from '@/services/usaspending/usaspending-serv
 
 const LOOKUP_LIMIT = 50;
 const LOOKUP_TIMEOUT_MS = 2_000;
+const SHORT_NUMERIC_AGENCY_CODE = /^\d{1,2}$/;
+
+/**
+ * Normalizes a directory toptier agency code for upstream lookups and filters:
+ * trims surrounding whitespace (returning `undefined` when blank), zero-pads
+ * 1–2 ASCII digits to three (`"80"` → `"080"`, `"7"` → `"007"`), and leaves
+ * 3–4 digit codes and non-numeric values untouched (trimmed).
+ */
+export function normalizeAgencyCode(code: string | undefined): string | undefined {
+  const trimmed = code?.trim();
+  if (!trimmed) return undefined;
+  return SHORT_NUMERIC_AGENCY_CODE.test(trimmed) ? trimmed.padStart(3, '0') : trimmed;
+}
 
 /** Awarding and funding names, each resolved against its own role's directory. */
 export const AGENCY_FILTER_FIELDS = {

@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getIdvAwardsTool } from '@/mcp-server/tools/definitions/get-idv-awards.tool.js';
 import { advertisedProperty, loadWithClampLimits } from '../helpers/clamp-mode.js';
 import { markdownText } from '../helpers/markdown-text.js';
+import { renderedContentText } from '../helpers/tool-result.js';
 
 const mockGetIdvAwards = vi.fn();
 
@@ -100,8 +101,12 @@ describe('limit above the 100 cap (#99)', () => {
     const notice = (result.structuredContent as { notice?: string }).notice;
     expect(notice).toContain('limit 250 exceeds the per-call maximum of 100');
     expect(notice).toContain(
-      'No child awards of type "child_awards" found for IDV "CONT_IDV_EMPTY"',
+      'Page 1 returned no results. The API did not supply a total match count.',
     );
+    expect(notice).toContain('CONT_IDV_EMPTY');
+    expect(notice).toContain('type="child_idvs"');
+    expect(notice).toContain('type="grandchild_awards"');
+    expect(notice).not.toContain('No child awards');
   });
 
   it('advertises no maximum by default, and maximum 100 with rejection under USASPENDING_CLAMP_LIMITS=false', async () => {
@@ -337,7 +342,7 @@ describe('getIdvAwardsTool', () => {
     expect(getEnrichment(ctx).has_next_page).toBe(true);
   });
 
-  it('populates empty-results notice for IDV with no children of requested type', async () => {
+  it('populates empty-results notice on page 1 suggesting only the other two types', async () => {
     mockGetIdvAwards.mockResolvedValueOnce({
       page_metadata: { page: 1, next: null, previous: null, hasNext: false, hasPrevious: false },
       results: [],
@@ -353,8 +358,11 @@ describe('getIdvAwardsTool', () => {
     expect(result.results).toHaveLength(0);
     const enrichment = getEnrichment(ctx);
     expect(typeof enrichment.notice).toBe('string');
-    expect(enrichment.notice).toContain('child_idvs');
+    expect(enrichment.notice).toContain('Page 1 returned no results.');
     expect(enrichment.notice).toContain('CONT_IDV_NOSUBS_0000');
+    expect(enrichment.notice).toContain('type="child_awards"');
+    expect(enrichment.notice).toContain('type="grandchild_awards"');
+    expect(enrichment.notice).not.toContain('child_idvs');
   });
 
   it('handles sparse child award — optional fields omitted by upstream', async () => {
@@ -431,5 +439,70 @@ describe('getIdvAwardsTool', () => {
     const text = (getIdvAwardsTool.format!(output)[0] as { text: string }).text;
     expect(text).toContain('**Has previous:** Yes');
     expect(text).toContain('**Has next:** Yes');
+  });
+
+  describe('exhausted pages and type suggestions (#146)', () => {
+    it.each([
+      ['child_awards', ['child_idvs', 'grandchild_awards']],
+      ['child_idvs', ['child_awards', 'grandchild_awards']],
+      ['grandchild_awards', ['child_awards', 'child_idvs']],
+    ] as const)(
+      'suggests only the two other types on empty page 1 for type=%s on both surfaces',
+      async (queriedType, [otherA, otherB]) => {
+        mockGetIdvAwards.mockResolvedValueOnce({
+          results: [],
+          page_metadata: {
+            page: 1,
+            next: null,
+            previous: null,
+            hasNext: false,
+            hasPrevious: false,
+          },
+        });
+
+        const result = await runToolContract(getIdvAwardsTool, {
+          award_id: 'CONT_IDV_NNK14MA74C_8000',
+          type: queriedType,
+          page: 1,
+        });
+
+        expect(result.isError).toBeFalsy();
+        const notice = (result.structuredContent as { notice?: string }).notice;
+        expect(notice).toContain(
+          'Page 1 returned no results. The API did not supply a total match count.',
+        );
+        expect(notice).toContain(`type="${otherA}"`);
+        expect(notice).toContain(`type="${otherB}"`);
+        expect(notice).not.toContain(`type="${queriedType}"`);
+        expect(notice).not.toContain('No child awards');
+        const rendered = renderedContentText(result);
+        expect(rendered).toContain(`type="${otherA}"`);
+        expect(rendered).toContain(`type="${otherB}"`);
+        expect(rendered).not.toContain(`type="${queriedType}"`);
+      },
+    );
+
+    it('emits a page-only notice on empty page 2+ without type suggestions or zero-match wording', async () => {
+      // Live capture: CONT_IDV_NNK14MA74C_8000, type="child_awards", page=99.
+      mockGetIdvAwards.mockResolvedValueOnce({
+        results: [],
+        page_metadata: { page: 99, next: null, previous: 98, hasNext: false, hasPrevious: true },
+      });
+
+      const result = await runToolContract(getIdvAwardsTool, {
+        award_id: 'CONT_IDV_NNK14MA74C_8000',
+        type: 'child_awards',
+        page: 99,
+      });
+
+      expect(result.isError).toBeFalsy();
+      const expectedNotice =
+        'Page 99 returned no results. The API did not supply a total match count.';
+      const notice = (result.structuredContent as { notice?: string }).notice;
+      expect(notice).toBe(expectedNotice);
+      expect(notice).not.toContain('No child awards');
+      expect(notice).not.toContain('type=');
+      expect(renderedContentText(result)).toContain(expectedNotice);
+    });
   });
 });

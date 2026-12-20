@@ -437,21 +437,24 @@ describe('award child records through the real service', () => {
         const fetch = servePage(endpoint, { results: [], page_metadata: { page, hasNext: false } });
         const result = await runChild(endpoint, { award_id: CONTRACT, page, limit: 100 });
         expect(result.isError).toBeFalsy();
+        const pageNotice = `Page ${page} returned no results. The API did not supply a total match count.`;
+        const page1Hint = endpoint === 'transactions' ? 'generated_internal_id' : 'subaward_count';
         expect(result.structuredContent).toMatchObject({
           results: [],
           page_metadata: { page, has_next: false, limit: 100 },
           current_page: page,
           has_next_page: false,
-          notice: expect.stringContaining(
-            endpoint === 'transactions' ? 'generated_internal_id' : 'subaward_count',
-          ),
+          notice: page === 1 ? expect.stringContaining(page1Hint) : pageNotice,
         });
         const text = markdownText(
           result.content.map((b) => ('text' in b ? b.text : '')).join('\n'),
         );
-        expect(text).toContain(
-          endpoint === 'transactions' ? 'generated_internal_id' : 'subaward_count',
-        );
+        expect(text).toContain(pageNotice);
+        if (page === 1) {
+          expect(text).toContain(page1Hint);
+        } else {
+          expect(text).not.toContain(page1Hint);
+        }
         expect(JSON.parse(String(fetch.mock.calls[0]?.[1]?.body))).toMatchObject({
           page,
           limit: 100,

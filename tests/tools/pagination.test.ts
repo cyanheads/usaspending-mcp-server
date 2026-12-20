@@ -6,7 +6,43 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import { resolveHasNext } from '@/mcp-server/tools/definitions/pagination.js';
+import { emptyPageNotice, resolveHasNext } from '@/mcp-server/tools/definitions/pagination.js';
+
+describe('emptyPageNotice', () => {
+  const zeroNotice = 'No matching items found.';
+
+  it('returns zeroTotalNotice when total is 0 on page 1 or later pages', () => {
+    expect(emptyPageNotice(1, 10, 0, zeroNotice)).toBe(zeroNotice);
+    expect(emptyPageNotice(3, 10, 0, zeroNotice)).toBe(zeroNotice);
+  });
+
+  it('reports past-the-end when total is positive and the page offset meets or exceeds total', () => {
+    expect(emptyPageNotice(2, 10, 10, zeroNotice)).toBe(
+      'Page 2 is past the end of the 10 matching results. Request an earlier page with the same filters.',
+    );
+    expect(emptyPageNotice(999, 10, 134, zeroNotice)).toBe(
+      'Page 999 is past the end of the 134 matching results. Request an earlier page with the same filters.',
+    );
+    expect(emptyPageNotice(99, 10, 1, zeroNotice)).toBe(
+      'Page 99 is past the end of the 1 matching results. Request an earlier page with the same filters.',
+    );
+  });
+
+  it('reports total match count without past-the-end when total is positive and offset is below total', () => {
+    expect(emptyPageNotice(1, 10, 134, zeroNotice)).toBe(
+      'Page 1 returned no results. The API reports 134 matching results across all pages.',
+    );
+  });
+
+  it('reports a page-only notice when total is unknown', () => {
+    expect(emptyPageNotice(1, 10, undefined, zeroNotice)).toBe(
+      'Page 1 returned no results. The API did not supply a total match count.',
+    );
+    expect(emptyPageNotice(99, 10, undefined, zeroNotice)).toBe(
+      'Page 99 returned no results. The API did not supply a total match count.',
+    );
+  });
+});
 
 describe('resolveHasNext', () => {
   it('honors a truthful upstream flag on an interior full page', () => {

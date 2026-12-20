@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getAwardTransactionsTool } from '@/mcp-server/tools/definitions/get-award-transactions.tool.js';
 import { advertisedProperty, loadWithClampLimits } from '../helpers/clamp-mode.js';
 import { markdownText } from '../helpers/markdown-text.js';
+import { renderedContentText } from '../helpers/tool-result.js';
 
 const mockGetAwardTransactions = vi.fn();
 
@@ -288,5 +289,85 @@ describe('getAwardTransactionsTool', () => {
     const text = (getAwardTransactionsTool.format!(output)[0] as { text: string }).text;
     expect(text).toContain('**Total items:** ~48');
     expect(text).not.toContain(' of ~');
+  });
+
+  describe('exhausted pages (#146)', () => {
+    it('emits a page-only notice on empty page 2+ without claiming zero transactions', async () => {
+      // Live capture: CONT_AWD_N0001917C0015_9700_-NONE-_-NONE-, page=99.
+      mockGetAwardTransactions.mockResolvedValueOnce({
+        page_metadata: { page: 99, next: null, previous: 98, hasNext: false, hasPrevious: true },
+        results: [],
+      });
+
+      const result = await runToolContract(getAwardTransactionsTool, {
+        award_id: 'CONT_AWD_N0001917C0015_9700_-NONE-_-NONE-',
+        page: 99,
+      });
+
+      expect(result.isError).toBeFalsy();
+      const expectedNotice =
+        'Page 99 returned no results. The API did not supply a total match count.';
+      const notice = (result.structuredContent as { notice?: string }).notice;
+      expect(notice).toBe(expectedNotice);
+      expect(notice).not.toContain('No transactions found');
+      expect(notice).not.toContain('generated_internal_id');
+      expect(renderedContentText(result)).toContain(expectedNotice);
+    });
+
+    it('appends the award_id verification hint on empty page 1 when total is omitted', async () => {
+      mockGetAwardTransactions.mockResolvedValueOnce({
+        page_metadata: { page: 1, hasNext: false, hasPrevious: false },
+        results: [],
+      });
+
+      const result = await runToolContract(getAwardTransactionsTool, {
+        award_id: 'CONT_AWD_UNKNOWN',
+        page: 1,
+      });
+
+      const notice = (result.structuredContent as { notice?: string }).notice;
+      expect(notice).toContain(
+        'Page 1 returned no results. The API did not supply a total match count.',
+      );
+      expect(notice).toContain('CONT_AWD_UNKNOWN');
+      expect(notice).toContain('generated_internal_id');
+      expect(notice).not.toContain('No transactions found');
+      expect(renderedContentText(result)).toContain('generated_internal_id');
+    });
+
+    it('reports past-the-end when upstream supplies a positive total', async () => {
+      mockGetAwardTransactions.mockResolvedValueOnce({
+        page_metadata: { page: 4, total: 15, limit: 5, hasNext: false, hasPrevious: true },
+        results: [],
+      });
+
+      const result = await runToolContract(getAwardTransactionsTool, {
+        award_id: 'CONT_AWD_TEST',
+        limit: 5,
+        page: 4,
+      });
+
+      const expectedNotice =
+        'Page 4 is past the end of the 15 matching results. Request an earlier page with the same filters.';
+      expect((result.structuredContent as { notice?: string }).notice).toBe(expectedNotice);
+      expect(renderedContentText(result)).toContain(expectedNotice);
+    });
+
+    it('composes limit clamp with page-only notice on exhausted page 2+', async () => {
+      mockGetAwardTransactions.mockResolvedValueOnce({
+        page_metadata: { page: 99, hasNext: false, hasPrevious: true },
+        results: [],
+      });
+
+      const result = await runToolContract(getAwardTransactionsTool, {
+        award_id: 'CONT_AWD_TEST',
+        limit: 5001,
+        page: 99,
+      });
+
+      expect((result.structuredContent as { notice?: string }).notice).toBe(
+        'limit 5001 exceeds the per-call maximum of 5000; this call used limit 5000. Page 99 returned no results. The API did not supply a total match count.',
+      );
+    });
   });
 });

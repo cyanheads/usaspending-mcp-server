@@ -6,9 +6,11 @@
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { normalizeAgencyCode } from '@/mcp-server/tools/definitions/agency-filters.js';
 import { searchFederalAccountsTool } from '@/mcp-server/tools/definitions/search-federal-accounts.tool.js';
 import { advertisedProperty, loadWithClampLimits } from '../helpers/clamp-mode.js';
 import { markdownText } from '../helpers/markdown-text.js';
+import { renderedContentText } from '../helpers/tool-result.js';
 
 const mockSearchFederalAccounts = vi.fn();
 
@@ -320,5 +322,254 @@ describe('searchFederalAccountsTool', () => {
     const text = (searchFederalAccountsTool.format!(output)[0] as { text: string }).text;
     expect(text).toContain('**Total items:** ~200');
     expect(text).not.toContain(' of ~');
+  });
+
+  describe('agency_identifier and keyword normalization (#149)', () => {
+    it.each([
+      ['80', '080'],
+      [' 80 ', '080'],
+      ['7', '007'],
+      [' 7 ', '007'],
+      ['080', '080'],
+      [' 080 ', '080'],
+      ['1601', '1601'],
+      [' 1601 ', '1601'],
+      [' abc ', 'abc'],
+    ])(
+      'normalizes agency_identifier %j to %j before sending upstream',
+      async (inputCode, expected) => {
+        mockSearchFederalAccounts.mockResolvedValueOnce({
+          count: 18,
+          limit: 5,
+          page: 1,
+          fy: '2026',
+          hasNext: true,
+          results: [
+            {
+              account_number: '080-0124',
+              account_name: 'Exploration, National Aeronautics and Space Administration',
+              agency_identifier: '080',
+              managing_agency: 'National Aeronautics and Space Administration',
+              managing_agency_acronym: 'NASA',
+              budgetary_resources: 15566848830.37,
+            },
+          ],
+        });
+
+        const result = await runToolContract(searchFederalAccountsTool, {
+          agency_identifier: inputCode,
+          limit: 5,
+        });
+
+        expect(result.isError).toBeFalsy();
+        expect(mockSearchFederalAccounts).toHaveBeenLastCalledWith(
+          expect.objectContaining({ filters: { agency_identifier: expected } }),
+          expect.anything(),
+        );
+      },
+    );
+
+    it('echoes the normalized agency_identifier in the zero-match notice', async () => {
+      mockSearchFederalAccounts.mockResolvedValueOnce({
+        count: 0,
+        limit: 10,
+        page: 1,
+        hasNext: false,
+        results: [],
+      });
+
+      const result = await runToolContract(searchFederalAccountsTool, { agency_identifier: ' 7 ' });
+
+      const notice = (result.structuredContent as { notice?: string }).notice;
+      expect(notice).toContain('agency_identifier="007"');
+      expect(notice).not.toContain('agency_identifier=" 7 "');
+      expect(renderedContentText(result)).toContain('agency_identifier="007"');
+    });
+
+    it.each(['', '   '])('treats blank agency_identifier %j as unset', async (blank) => {
+      mockSearchFederalAccounts.mockResolvedValueOnce({
+        count: 0,
+        limit: 10,
+        page: 1,
+        hasNext: false,
+        results: [],
+      });
+
+      const result = await runToolContract(searchFederalAccountsTool, { agency_identifier: blank });
+
+      expect(mockSearchFederalAccounts).toHaveBeenLastCalledWith(
+        { sort: { field: 'budgetary_resources', direction: 'desc' }, page: 1, limit: 10 },
+        expect.anything(),
+      );
+      const notice = (result.structuredContent as { notice?: string }).notice;
+      expect(notice).toBe(
+        'No federal accounts matched. Try a different keyword or agency identifier.',
+      );
+      expect(notice).not.toContain('agency_identifier=');
+    });
+
+    it('omits blank agency_identifier while keeping fiscal_year in filters', async () => {
+      mockSearchFederalAccounts.mockResolvedValueOnce({
+        fy: '2025',
+        count: 1,
+        page: 1,
+        hasNext: false,
+        results: [{ account_number: '080-0124' }],
+      });
+
+      await runToolContract(searchFederalAccountsTool, {
+        agency_identifier: '   ',
+        fiscal_year: 2025,
+      });
+
+      expect(mockSearchFederalAccounts).toHaveBeenLastCalledWith(
+        expect.objectContaining({ filters: { fy: '2025' } }),
+        expect.anything(),
+      );
+    });
+
+    it.each(['', '   '])(
+      'treats blank keyword %j as unset upstream and in empty-result notices',
+      async (blank) => {
+        mockSearchFederalAccounts.mockResolvedValueOnce({
+          count: 0,
+          limit: 10,
+          page: 1,
+          hasNext: false,
+          results: [],
+        });
+
+        const result = await runToolContract(searchFederalAccountsTool, { keyword: blank });
+
+        expect(mockSearchFederalAccounts).toHaveBeenLastCalledWith(
+          { sort: { field: 'budgetary_resources', direction: 'desc' }, page: 1, limit: 10 },
+          expect.anything(),
+        );
+        const notice = (result.structuredContent as { notice?: string }).notice;
+        expect(notice).toBe(
+          'No federal accounts matched. Try a different keyword or agency identifier.',
+        );
+        expect(notice).not.toContain('keyword=');
+      },
+    );
+
+    it('preserves nonblank keyword forwarding and trims surrounding whitespace', async () => {
+      mockSearchFederalAccounts.mockResolvedValueOnce({
+        count: 0,
+        limit: 10,
+        page: 1,
+        hasNext: false,
+        results: [],
+      });
+
+      const result = await runToolContract(searchFederalAccountsTool, { keyword: ' defense ' });
+
+      expect(mockSearchFederalAccounts).toHaveBeenLastCalledWith(
+        expect.objectContaining({ keyword: 'defense' }),
+        expect.anything(),
+      );
+      expect((result.structuredContent as { notice?: string }).notice).toContain(
+        'keyword="defense"',
+      );
+    });
+
+    it('documents 1-2 digit zero-padding on agency_identifier', () => {
+      expect(
+        advertisedProperty(searchFederalAccountsTool.input, 'agency_identifier'),
+      ).toMatchObject({
+        description: expect.stringMatching(/zero-padded.*"80" becomes "080"/i),
+      });
+    });
+  });
+
+  describe('normalizeAgencyCode', () => {
+    it.each([
+      [undefined, undefined],
+      ['', undefined],
+      ['   ', undefined],
+      ['0', '000'],
+      ['7', '007'],
+      [' 80 ', '080'],
+      ['080', '080'],
+      ['1601', '1601'],
+      ['00080', '00080'],
+      [' abc ', 'abc'],
+      [' 8a ', '8a'],
+      ['-5', '-5'],
+      ['٨٠', '٨٠'],
+    ])('normalizes %j to %j', (rawCode, expected) => {
+      expect(normalizeAgencyCode(rawCode)).toBe(expected);
+    });
+  });
+
+  describe('exhausted pages (#146)', () => {
+    it('reports past-the-end on both surfaces when page exceeds positive count', async () => {
+      // Live capture: agency_identifier="070", page=999, limit=10.
+      mockSearchFederalAccounts.mockResolvedValueOnce({
+        count: 134,
+        limit: 10,
+        page: 999,
+        fy: '2026',
+        keyword: null,
+        next: null,
+        previous: 998,
+        hasNext: false,
+        hasPrevious: true,
+        results: [],
+      });
+
+      const result = await runToolContract(searchFederalAccountsTool, {
+        agency_identifier: '070',
+        page: 999,
+        limit: 10,
+      });
+
+      expect(result.isError).toBeFalsy();
+      const expectedNotice =
+        'Page 999 is past the end of the 134 matching results. Request an earlier page with the same filters.';
+      expect((result.structuredContent as { notice?: string }).notice).toBe(expectedNotice);
+      expect((result.structuredContent as { notice?: string }).notice).not.toContain(
+        'No federal accounts matched',
+      );
+      expect(renderedContentText(result)).toContain(expectedNotice);
+    });
+
+    it('composes limit clamp and past-the-end notices on an exhausted page', async () => {
+      mockSearchFederalAccounts.mockResolvedValueOnce({
+        count: 134,
+        limit: 100,
+        page: 999,
+        hasNext: false,
+        results: [],
+      });
+
+      const result = await runToolContract(searchFederalAccountsTool, {
+        agency_identifier: '070',
+        page: 999,
+        limit: 150,
+      });
+
+      const notice = (result.structuredContent as { notice?: string }).notice;
+      expect(notice).toBe(
+        'limit 150 exceeds the per-call maximum of 100; this call used limit 100. Page 999 is past the end of the 134 matching results. Request an earlier page with the same filters.',
+      );
+      expect(renderedContentText(result)).toContain(
+        'Page 999 is past the end of the 134 matching results',
+      );
+    });
+
+    it('avoids zero-match wording when count is omitted by upstream', async () => {
+      mockSearchFederalAccounts.mockResolvedValueOnce({
+        page: 2,
+        hasNext: false,
+        results: [],
+      });
+
+      const result = await runToolContract(searchFederalAccountsTool, { page: 2 });
+
+      expect((result.structuredContent as { notice?: string }).notice).toBe(
+        'Page 2 returned no results. The API did not supply a total match count.',
+      );
+    });
   });
 });

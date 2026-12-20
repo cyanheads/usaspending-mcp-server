@@ -4,7 +4,7 @@ description: Use with usaspending_* tools to trace federal awards through recipi
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.5"
+  version: "1.6"
 ---
 
 ## Scope
@@ -16,6 +16,7 @@ Use USAspending for federal award investigations and spending comparisons. Award
 Preserve identifiers returned at each hop rather than constructing them from display names:
 
 - Award search's `generated_internal_id` opens the award detail and award drill-down tools. The displayed award number is not the chain ID. An IDV child's `generated_unique_award_id` opens that child's detail.
+- When you already have a contract PIID, grant FAIN, or assistance URI, pass it in `award_ids` (flat or `filters.award_ids`) on usaspending_search_awards rather than `keyword`. `award_ids` matches whole identifiers exactly and case-sensitively (award-search-only; filters by prime award in subaward mode) and returns `generated_internal_id` for detail and drill-down tools, while `matches_by_group` flags IDs in other award-type groups under the contracts default.
 - Recipient search's `id`, award search rows' and award detail's `recipient_id`, and recipient-category rows' `recipient_id` identify recipient profiles. Preserve the hierarchy suffix; UEI and DUNS are separate identifiers.
 - Award funding rows' `federal_account` and account search's `account_number` open the federal-account tools. A detail's Treasury Account Symbol child code is not a federal-account code.
 
@@ -27,7 +28,7 @@ Before treating an empty ID-keyed listing as evidence of no activity, confirm th
 
 Before interpreting an agency-filtered zero, check whether the response verified the agency name. An unresolved-name notice means zero spending does not establish that the agency had no activity; use the agency lookup to confirm the intended name. The awarding and funding roles resolve in separate directories: confirm `agency_name` with usaspending_autocomplete_filters `type=awarding_agency` and `funding_agency_name` with `type=funding_agency`, never one role's match in the other.
 
-Before reading a contract-filter zero (`extent_competed_type_codes`, `set_aside_type_codes`, `contract_pricing_type_codes` on usaspending_search_awards), remember the codes are free FPDS strings and an unknown or misspelled one matches nothing without an error. Take them from the `competition` and `contract_pricing` codes of usaspending_get_award, and check the echoed `applied_*` codes. Contracts and IDVs only; most recent contracts carry no set-aside code at all.
+Before reading a contract-filter zero (`extent_competed_type_codes`, `set_aside_type_codes`, `contract_pricing_type_codes` on usaspending_search_awards and in `filters` on usaspending_spending_by_category, usaspending_spending_by_geography, and usaspending_spending_over_time), remember the codes are free FPDS strings and an unknown or misspelled one matches nothing without an error. Take them from the `competition` and `contract_pricing` codes of usaspending_get_award, and check the echoed `applied_*` codes. Contracts and IDVs only (assistance-only `award_type_codes` fails `contract_filters_type_mismatch` on the analytics tools; any assistance code fails on award search), and they narrow subawards too when `subawards: true`; most recent contracts carry no set-aside code at all.
 
 Before attributing a matching award's amount to an Assistance Listing or DEF code, inspect the award's listing obligations or DEF funding breakdown. These filters select matching awards; the returned whole-award amount is not the requested listing's or code's share.
 
@@ -41,7 +42,7 @@ Recipient search amounts are precomputed trailing-12-month obligations and can d
 
 Use usaspending_search_awards to discover prime awards by recipient name. Check the identity using a row's `recipient_id`. The analytics tools also accept `filters.recipient_name`. A partial name can include several entities. For exact prime-award totals, use the returned recipient hash and select the relevant award types. If the profile times out, carry the hash directly into usaspending_spending_over_time with `group: "fiscal_year"`.
 
-For subcontracts or subgrants the organization received, use award search with `subawards: true` and its recipient name. The subawardee and prime recipient can differ. Follow `prime_award_generated_internal_id` to inspect the prime, and keep the subaward number as text, including leading zeros. Page by number. A prime ID can repeat across subawards with the same sort value, making the provider's cursor unreliable.
+For subcontracts or subgrants the organization received, use award search with `subawards: true` and its recipient name (on usaspending_spending_over_time and usaspending_spending_by_geography, `filters.recipient_id` is rejected as `subaward_recipient_id_unsupported` in subaward mode — use `filters.recipient_name`). The subawardee and prime recipient can differ, and in subaward mode on all three tools `recipient_types` filters the prime recipient's business categories rather than the sub-awardee's (USAspending offers no sub-awardee business-category filter; the response discloses this in `notice` beside `applied_recipient_types`). Follow `prime_award_generated_internal_id` to inspect the prime, and keep the subaward number as text, including leading zeros. Page by number. A prime ID can repeat across subawards with the same sort value, making the provider's cursor unreliable.
 
 A recipient can have several parents; the profile's `parents` lists each. A `-P` parent lists its child recipients, but that list is a best-effort second request: when `unavailable_sections` names `children`, the profile stands and the child list is unknown, not empty.
 

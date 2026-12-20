@@ -222,8 +222,7 @@ export interface SentLocation {
 
 /** The resolved location, `undefined` when every field is blank, or why it cannot be sent. */
 export type LocationResolution =
-  | { location: SentLocation | undefined; ok: true }
-  | { message: string; ok: false };
+  { location: SentLocation | undefined; ok: true } | { message: string; ok: false };
 
 const fail = (message: string): LocationResolution => ({ ok: false, message });
 

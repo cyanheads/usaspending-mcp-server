@@ -14,6 +14,7 @@ import { spendingByGeographyTool } from '@/mcp-server/tools/definitions/spending
 import { spendingOverTimeTool } from '@/mcp-server/tools/definitions/spending-over-time.tool.js';
 import { advertisedProperty, loadWithClampLimits } from '../helpers/clamp-mode.js';
 import { markdownText } from '../helpers/markdown-text.js';
+import { renderedContentText } from '../helpers/tool-result.js';
 
 const mockAutocompleteNaics = vi.fn();
 const mockAutocompletePsc = vi.fn();
@@ -21,6 +22,7 @@ const mockAutocompleteCfda = vi.fn();
 const mockAutocompleteAgency = vi.fn();
 const mockAutocompleteRecipient = vi.fn();
 const mockAutocompleteLocation = vi.fn();
+const mockGetDefCodesReference = vi.fn();
 
 vi.mock('@/services/usaspending/usaspending-service.js', () => ({
   getUSASpendingService: () => ({
@@ -30,6 +32,7 @@ vi.mock('@/services/usaspending/usaspending-service.js', () => ({
     autocompleteAgency: mockAutocompleteAgency,
     autocompleteRecipient: mockAutocompleteRecipient,
     autocompleteLocation: mockAutocompleteLocation,
+    getDefCodesReference: mockGetDefCodesReference,
   }),
 }));
 
@@ -1342,5 +1345,101 @@ describe('type location (#108)', () => {
 
     expect(mockAutocompleteLocation).not.toHaveBeenCalled();
     expect(rowsOf(result)).toEqual([{ code: '221310', name: 'Water Supply' }]);
+  });
+});
+
+describe('blank search_text rejection (#147)', () => {
+  const ALL_MOCKS = [
+    mockAutocompleteNaics,
+    mockAutocompletePsc,
+    mockAutocompleteCfda,
+    mockAutocompleteAgency,
+    mockAutocompleteRecipient,
+    mockAutocompleteLocation,
+    mockGetDefCodesReference,
+  ];
+  const ALL_TYPES = [
+    'naics',
+    'psc',
+    'cfda',
+    'awarding_agency',
+    'funding_agency',
+    'recipient',
+    'location',
+    'def_code',
+  ] as const;
+
+  afterEach(() => {
+    for (const mock of ALL_MOCKS) mock.mockReset();
+  });
+
+  it('characterizes nonblank search_text reaching upstream unchanged (including def_code)', async () => {
+    mockAutocompleteNaics.mockResolvedValueOnce({
+      results: [{ naics: '221310', naics_description: 'Water Supply' }],
+    });
+    const naics = await runToolContract(autocompleteFiltersTool, {
+      type: 'naics',
+      search_text: ' water ',
+    });
+    expect(naics.isError).toBeFalsy();
+    expect(mockAutocompleteNaics).toHaveBeenLastCalledWith(' water ', 11, expect.anything());
+
+    mockGetDefCodesReference.mockResolvedValueOnce([
+      { code: 'L', title: 'CARES Act', public_law: '116-136', disaster: 'covid_19' },
+    ]);
+    const def = await runToolContract(autocompleteFiltersTool, {
+      type: 'def_code',
+      search_text: ' L ',
+    });
+    expect(def.isError).toBeFalsy();
+    expect(mockGetDefCodesReference).toHaveBeenCalledTimes(1);
+    expect(def.structuredContent).toMatchObject({
+      type: 'def_code',
+      total: 1,
+      results: [{ code: 'L', name: 'CARES Act' }],
+    });
+  });
+
+  it.each(ALL_TYPES)(
+    'rejects whitespace-only search_text for %s as invalid_search_text with zero upstream calls',
+    async (type) => {
+      for (const blank of ['   ', '\t\n']) {
+        const result = await runToolContract(autocompleteFiltersTool, {
+          type,
+          search_text: blank,
+        });
+
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          error: {
+            code: JsonRpcErrorCode.ValidationError,
+            data: { reason: 'invalid_search_text' },
+          },
+        });
+        expect(renderedContentText(result)).toContain('invalid_search_text');
+        for (const mock of ALL_MOCKS) expect(mock).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  it('rejects empty search_text before upstream and fails invalid_search_text if handler receives empty text directly', async () => {
+    const schemaRejected = await runToolContract(autocompleteFiltersTool, {
+      type: 'naics',
+      search_text: '',
+    });
+    expect(schemaRejected.isError).toBe(true);
+    expect(schemaRejected.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.InvalidParams },
+    });
+    for (const mock of ALL_MOCKS) expect(mock).not.toHaveBeenCalled();
+
+    const ctx = createMockContext({ errors: autocompleteFiltersTool.errors });
+    await expect(
+      autocompleteFiltersTool.handler({ type: 'naics', search_text: '', limit: 10 }, ctx),
+    ).rejects.toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      data: { reason: 'invalid_search_text' },
+    });
+    for (const mock of ALL_MOCKS) expect(mock).not.toHaveBeenCalled();
   });
 });

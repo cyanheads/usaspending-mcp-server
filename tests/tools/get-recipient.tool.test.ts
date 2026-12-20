@@ -3,12 +3,14 @@
  * @module tests/tools/get-recipient.tool.test
  */
 
+import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getRecipientTool } from '@/mcp-server/tools/definitions/get-recipient.tool.js';
 import { advertisedProperty, loadWithClampLimits } from '../helpers/clamp-mode.js';
 import { markdownText } from '../helpers/markdown-text.js';
+import { contentText } from '../helpers/tool-result.js';
 
 const mockGetRecipient = vi.fn();
 const mockGetRecipientChildren = vi.fn();
@@ -801,4 +803,65 @@ describe('parents and children (#110)', () => {
       expect(mockGetRecipient).not.toHaveBeenCalled();
     });
   });
+});
+
+describe('fiscal_year blank and case-insensitive all (#147)', () => {
+  it('characterizes existing all-years selector and optional JSON Schema', async () => {
+    const schema = z.toJSONSchema(getRecipientTool.input, { io: 'input' }) as {
+      required?: string[];
+    };
+    expect(schema.required ?? []).toEqual(['recipient_id']);
+    expect(advertisedProperty(getRecipientTool.input, 'fiscal_year')).toMatchObject({
+      anyOf: [{ type: 'integer', minimum: 2001, maximum: 2030 }, { const: 'all' }],
+    });
+
+    mockGetRecipient.mockResolvedValueOnce({ name: 'Acme', total_transaction_amount: 500 });
+    const result = await runToolContract(getRecipientTool, {
+      recipient_id: 'abc123-R',
+      fiscal_year: 'all',
+    });
+    expect(result.isError).toBeFalsy();
+    expect(mockGetRecipient).toHaveBeenLastCalledWith(
+      'abc123-R',
+      { fiscal_year: 'all' },
+      expect.anything(),
+    );
+    expect(result.structuredContent).toMatchObject({ period: 'all fiscal years' });
+    expect(contentText(result)).toContain('**Period:** all fiscal years');
+  });
+
+  it.each(['', '   ', '\t'])('treats blank fiscal_year %j as omitted', async (fiscal_year) => {
+    mockGetRecipient.mockResolvedValueOnce({ name: 'Acme', total_transaction_amount: 250 });
+
+    const result = await runToolContract(getRecipientTool, {
+      recipient_id: 'abc123-R',
+      fiscal_year,
+    } as never);
+
+    expect(result.isError).toBeFalsy();
+    expect(mockGetRecipient).toHaveBeenLastCalledWith('abc123-R', {}, expect.anything());
+    expect(result.structuredContent).toMatchObject({ period: 'trailing 12 months' });
+    expect(contentText(result)).toContain('**Period:** trailing 12 months');
+  });
+
+  it.each(['ALL', 'All', ' all ', ' ALL '])(
+    'normalizes %j to "all" on the MCP call path',
+    async (fiscal_year) => {
+      mockGetRecipient.mockResolvedValueOnce({ name: 'Acme', total_transaction_amount: 750 });
+
+      const result = await runToolContract(getRecipientTool, {
+        recipient_id: 'abc123-R',
+        fiscal_year,
+      } as never);
+
+      expect(result.isError).toBeFalsy();
+      expect(mockGetRecipient).toHaveBeenLastCalledWith(
+        'abc123-R',
+        { fiscal_year: 'all' },
+        expect.anything(),
+      );
+      expect(result.structuredContent).toMatchObject({ period: 'all fiscal years' });
+      expect(contentText(result)).toContain('**Period:** all fiscal years');
+    },
+  );
 });

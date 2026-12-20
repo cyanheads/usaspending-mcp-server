@@ -15,7 +15,7 @@ import type {
 } from '@/services/usaspending/types.js';
 import { getUSASpendingService } from '@/services/usaspending/usaspending-service.js';
 import { countLimit, LimitClampSchema, limitClampTrailer } from './count-limit.js';
-import { CODE_FILTER_FIELDS, normalizeCodeFilters } from './filters.js';
+import { CODE_FILTER_FIELDS, normalizeAwardTypeCodes, normalizeCodeFilters } from './filters.js';
 import { formatCurrency } from './formatting.js';
 import { emptyPageNotice, formatPaginationLine } from './pagination.js';
 
@@ -368,13 +368,14 @@ export const disasterSpendingTool = tool('usaspending_disaster_spending', {
     const svc = getUSASpendingService();
     const deadlineAt = svc.disasterDeadline();
     const defCodes = normalizeCodeFilters({ def_codes: input.filters?.def_codes }).def_codes;
+    const awardTypeCodes = normalizeAwardTypeCodes(input.filters?.award_type_codes);
     const notices: string[] = [];
     const query = input.filters?.query?.trim();
     const ignoredFilters: string[] = [];
     if (query && input.dimension !== 'recipient') ignoredFilters.push('filters.query');
     if (input.filters?.geo_layer && input.dimension !== 'geography')
       ignoredFilters.push('filters.geo_layer');
-    if (input.filters?.award_type_codes?.length && input.dimension === 'overview')
+    if (awardTypeCodes && input.dimension === 'overview')
       ignoredFilters.push('filters.award_type_codes');
     if (ignoredFilters.length)
       notices.push(`Ignored for dimension "${input.dimension}": ${ignoredFilters.join(', ')}.`);
@@ -384,8 +385,7 @@ export const disasterSpendingTool = tool('usaspending_disaster_spending', {
     const baseBody: Record<string, unknown> = {};
     const filterBody: Record<string, unknown> = {};
     if (defCodes?.length) filterBody.def_codes = defCodes;
-    if (input.filters?.award_type_codes?.length)
-      filterBody.award_type_codes = input.filters.award_type_codes;
+    if (awardTypeCodes) filterBody.award_type_codes = awardTypeCodes;
     if (query && input.dimension === 'recipient') filterBody.query = query;
     if (Object.keys(filterBody).length > 0) baseBody.filter = filterBody;
 

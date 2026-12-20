@@ -15,6 +15,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { searchAwardsTool } from '@/mcp-server/tools/definitions/search-awards.tool.js';
 import { advertisedProperty, loadWithClampLimits } from '../helpers/clamp-mode.js';
 import { markdownText } from '../helpers/markdown-text.js';
+import { contentText, renderedContentText } from '../helpers/tool-result.js';
 
 const mockSearchAwards = vi.fn();
 const mockCountAwards = vi.fn();
@@ -2712,5 +2713,284 @@ describe('searchAwardsTool limit above the 100 cap (#99)', () => {
     expect(rejected.isError).toBe(true);
     expect(markdownText(raw(rejected))).toContain('Too big: expected number to be <=100');
     expect(mockSearchAwards).not.toHaveBeenCalled();
+  });
+});
+
+describe('searchAwardsTool award_ids filter (#151, #150)', () => {
+  const run = (args: Record<string, unknown>) =>
+    runToolContract(searchAwardsTool, { limit: 10, ...args });
+  const searchFilters = () =>
+    mockSearchAwards.mock.calls.at(-1)?.[0].filters as Record<string, unknown>;
+  const countCalls = () =>
+    mockCountAwards.mock.calls.map(([filters]) => filters as Record<string, unknown>);
+
+  beforeEach(() => {
+    mockSearchAwards.mockReset();
+    mockSearchAwards.mockResolvedValue({
+      results: [
+        {
+          'Award ID': 'NNK14MA74C',
+          generated_internal_id: 'CONT_IDV_NNK14MA74C_8000',
+          'Recipient Name': 'SPACE EXPLORATION TECHNOLOGIES CORP.',
+        },
+      ],
+      page_metadata: { hasNext: false, page: 1 },
+    });
+    mockCountAwards.mockReset();
+    mockCountAwards.mockResolvedValue({
+      contracts: 2,
+      idvs: 1,
+      grants: 1,
+      direct_payments: 0,
+      loans: 0,
+      other: 0,
+    });
+  });
+
+  it('trims award_ids, drops blanks, preserves letter case, forwards to search and both counts, and echoes on both surfaces', async () => {
+    const result = await run({
+      award_ids: ['  NNK14MA74C  ', '   ', ''],
+      award_type_codes: [
+        'IDV_A',
+        'IDV_B',
+        'IDV_B_A',
+        'IDV_B_B',
+        'IDV_B_C',
+        'IDV_C',
+        'IDV_D',
+        'IDV_E',
+      ],
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(searchFilters()).toEqual({
+      award_type_codes: [
+        'IDV_A',
+        'IDV_B',
+        'IDV_B_A',
+        'IDV_B_B',
+        'IDV_B_C',
+        'IDV_C',
+        'IDV_D',
+        'IDV_E',
+      ],
+      award_ids: ['NNK14MA74C'],
+    });
+    expect(countCalls()).toEqual([searchFilters(), { award_ids: ['NNK14MA74C'] }]);
+    expect(result.structuredContent).toMatchObject({ applied_award_ids: 'NNK14MA74C' });
+    expect(contentText(result)).toContain('**applied_award_ids:** `NNK14MA74C`');
+  });
+
+  it('preserves lowercase award_ids and names them in the empty-result notice', async () => {
+    mockSearchAwards.mockResolvedValueOnce({
+      results: [],
+      page_metadata: { hasNext: false, page: 1 },
+    });
+    mockCountAwards.mockResolvedValue(contractCount(0));
+
+    const result = await run({ award_ids: ['nnk14ma74c'] });
+
+    expect(result.isError).toBeFalsy();
+    expect(searchFilters().award_ids).toEqual(['nnk14ma74c']);
+    expect(result.structuredContent).toMatchObject({
+      applied_award_ids: 'nnk14ma74c',
+      notice: expect.stringContaining('award_ids=nnk14ma74c'),
+    });
+    expect(renderedContentText(result)).toContain('award_ids=nnk14ma74c');
+  });
+
+  it('surfaces matches_by_group for mixed-group award_ids under default contracts', async () => {
+    const ids = ['N0002417C2117', 'FA821920C0006', 'NNK14MA74C', 'EMT-2023-PD-0003'];
+    const result = await run({ award_ids: ids });
+
+    expect(result.isError).toBeFalsy();
+    expect(searchFilters()).toEqual({ award_type_codes: ['A', 'B', 'C', 'D'], award_ids: ids });
+    expect(countCalls()).toEqual([
+      { award_type_codes: ['A', 'B', 'C', 'D'], award_ids: ids },
+      { award_ids: ids },
+    ]);
+    expect(result.structuredContent).toMatchObject({
+      applied_award_ids: ids.join(', '),
+      matches_by_group: {
+        contracts: 2,
+        idvs: 1,
+        grants: 1,
+        direct_payments: 0,
+        loans: 0,
+        other: 0,
+      },
+      notice: expect.stringContaining('idvs 1'),
+    });
+    expect(result.structuredContent).toMatchObject({
+      notice: expect.stringContaining('grants 1'),
+    });
+    expect(contentText(result)).toContain('**Matches by award-type group:**');
+  });
+
+  it('lets nonblank nested filters.award_ids win, falls back on all-blank nested, and omits empty effective lists', async () => {
+    const nestedWins = await run({
+      award_ids: ['N0002417C2117'],
+      filters: { award_ids: ['  NNK14MA74C  '] },
+    });
+    expect(nestedWins.isError).toBeFalsy();
+    expect(searchFilters().award_ids).toEqual(['NNK14MA74C']);
+    expect(nestedWins.structuredContent).toMatchObject({ applied_award_ids: 'NNK14MA74C' });
+
+    mockSearchAwards.mockClear();
+    mockCountAwards.mockClear();
+    const fallsBack = await run({
+      award_ids: ['N0002417C2117'],
+      filters: { award_ids: ['', '   '] },
+    });
+    expect(fallsBack.isError).toBeFalsy();
+    expect(searchFilters().award_ids).toEqual(['N0002417C2117']);
+    expect(fallsBack.structuredContent).toMatchObject({ applied_award_ids: 'N0002417C2117' });
+
+    mockSearchAwards.mockClear();
+    mockCountAwards.mockClear();
+    const empty = await run({ award_ids: ['', '   '], filters: { award_ids: [] } });
+    expect(empty.isError).toBeFalsy();
+    expect(searchFilters()).toEqual({ award_type_codes: ['A', 'B', 'C', 'D'] });
+    expect(empty.structuredContent).not.toHaveProperty('applied_award_ids');
+    // No group count when award_type_codes is the only effective filter.
+    expect(countCalls()).toEqual([{ award_type_codes: ['A', 'B', 'C', 'D'] }]);
+  });
+
+  it('documents exact case-sensitive award_ids without maxItems and updates nested filters description (#150, #151)', () => {
+    const schema = z.toJSONSchema(searchAwardsTool.input, { io: 'input' }) as {
+      properties: Record<string, { description?: string; maxItems?: number }>;
+    };
+    const awardIdsProp = schema.properties.award_ids!;
+    expect(awardIdsProp.description).toMatch(/exact/i);
+    expect(awardIdsProp.description).toMatch(/case-sensitive/i);
+    expect(awardIdsProp.maxItems).toBeUndefined();
+
+    const filtersDesc = schema.properties.filters!.description!;
+    expect(filtersDesc).not.toContain("The three contract filters are award search's alone");
+    expect(filtersDesc).toContain('award_ids');
+  });
+});
+
+describe('searchAwardsTool blank optional inputs and description alignment (#147)', () => {
+  const run = (args: Record<string, unknown>) =>
+    runToolContract(searchAwardsTool, { limit: 5, ...args });
+  const searchSent = () => mockSearchAwards.mock.calls.at(-1)?.[0] as Record<string, unknown>;
+
+  beforeEach(() => {
+    mockSearchAwards.mockReset();
+    mockSearchAwards.mockResolvedValue({
+      results: [{ 'Award ID': 'A1', generated_internal_id: 'CONT_AWD_A1' }],
+      page_metadata: { hasNext: false, page: 1 },
+    });
+    mockCountAwards.mockReset();
+    mockCountAwards.mockResolvedValue(contractCount(1));
+  });
+
+  it('treats blank last_record_sort_value as unset while preserving nonblank values including "None"', async () => {
+    for (const blank of ['', '   ']) {
+      mockSearchAwards.mockClear();
+      const ok = await run({ award_type_codes: ['A'], last_record_sort_value: blank });
+      expect(ok.isError).toBeFalsy();
+      expect(searchSent()).toMatchObject({ page: 1 });
+      expect(searchSent()).not.toHaveProperty('last_record_sort_value');
+    }
+
+    const blankWithId = await run({ last_record_sort_value: '   ', last_record_unique_id: 42 });
+    expect(blankWithId.isError).toBe(true);
+    expect(blankWithId.structuredContent).toMatchObject({
+      error: { data: { reason: 'incomplete_cursor' } },
+    });
+
+    const loneNone = await run({ last_record_sort_value: 'None' });
+    expect(loneNone.isError).toBe(true);
+    expect(loneNone.structuredContent).toMatchObject({
+      error: { data: { reason: 'incomplete_cursor' } },
+    });
+
+    mockSearchAwards.mockClear();
+    const pairedNone = await run({ last_record_sort_value: 'None', last_record_unique_id: 42 });
+    expect(pairedNone.isError).toBeFalsy();
+    expect(searchSent()).toMatchObject({
+      last_record_sort_value: 'None',
+      last_record_unique_id: 42,
+    });
+    expect(searchSent()).not.toHaveProperty('page');
+  });
+
+  it('drops blank keyword, naics_codes, and recipient_name with no applied_* echoes and keeps nonblank keywords untrimmed', async () => {
+    const blankAll = await run({
+      keyword: '   ',
+      naics_codes: ['', '   '],
+      recipient_name: '   ',
+    });
+    expect(blankAll.isError).toBeFalsy();
+    expect(searchSent().filters).toEqual({ award_type_codes: ['A', 'B', 'C', 'D'] });
+    expect(blankAll.structuredContent).not.toHaveProperty('applied_keyword');
+    expect(blankAll.structuredContent).not.toHaveProperty('applied_naics_codes');
+    expect(blankAll.structuredContent).not.toHaveProperty('applied_recipient_name');
+
+    mockSearchAwards.mockClear();
+    const paddedKw = await run({ keyword: 'ab ' });
+    expect(paddedKw.isError).toBeFalsy();
+    expect((searchSent().filters as Record<string, unknown>).keywords).toEqual(['ab ']);
+    expect(paddedKw.structuredContent).toMatchObject({ applied_keyword: 'ab ' });
+
+    const shortKw = await run({ keyword: 'ab' });
+    expect(shortKw.isError).toBe(true);
+    expect(shortKw.structuredContent).toMatchObject({
+      error: {
+        data: {
+          reason: 'invalid_keyword',
+          recovery: {
+            hint: expect.stringContaining('whitespace-only'),
+          },
+        },
+      },
+    });
+  });
+
+  it('falls back to flat keyword, naics_codes, and recipient_name when nested values are blank', async () => {
+    const result = await run({
+      keyword: 'ab ',
+      naics_codes: ['541512'],
+      recipient_name: 'Lockheed',
+      filters: {
+        keywords: ['', '   '],
+        naics_codes: ['', '   '],
+        recipient_name: '   ',
+      },
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(searchSent().filters).toEqual({
+      award_type_codes: ['A', 'B', 'C', 'D'],
+      keywords: ['ab '],
+      naics_codes: { require: ['541512'] },
+      recipient_search_text: ['Lockheed'],
+    });
+    expect(result.structuredContent).toMatchObject({
+      applied_keyword: 'ab ',
+      applied_naics_codes: '541512',
+      applied_recipient_name: 'Lockheed',
+    });
+  });
+
+  it('omits blank recipient_name from positive-total empty-page notices and aligns its description', async () => {
+    mockSearchAwards.mockResolvedValueOnce({
+      results: [],
+      page_metadata: { hasNext: false, page: 2 },
+    });
+    mockCountAwards.mockResolvedValue(contractCount(10));
+
+    const result = await run({ recipient_name: '   ', page: 2 });
+    expect(result.isError).toBeFalsy();
+    const notice = (result.structuredContent as { notice?: string }).notice ?? '';
+    expect(notice).not.toContain('Recipient filter:');
+    expect(contentText(result)).not.toContain('Recipient filter:');
+
+    const desc = searchAwardsTool.input.shape.recipient_name.description!;
+    expect(desc).toContain('UEI');
+    expect(desc).toContain('DUNS');
+    expect(desc).not.toContain('recipient_search_text');
   });
 });

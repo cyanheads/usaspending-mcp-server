@@ -1,9 +1,8 @@
 /**
  * @fileoverview Shared filter builder for USAspending analytics endpoints, and the
- * program, product/service, and emergency-funding code filters and the
- * place-of-performance and recipient location filters shared by
- * `usaspending_search_awards` and the three spending analytics tools, plus the
- * contract competition, set-aside, and pricing filters award search alone takes.
+ * program, product/service, emergency-funding, contract competition/set-aside/pricing,
+ * and place-of-performance and recipient location filters shared by
+ * `usaspending_search_awards` and the three spending analytics tools.
  * @module mcp-server/tools/definitions/filters
  */
 
@@ -22,7 +21,7 @@ const PARENT_RECIPIENT_SCOPE =
   'A -P recipient ID covers awards USAspending attributes to that parent. Historical parent attribution can vary. For the entity’s own awards, use the returned -C ID for awards recorded with a parent or the returned -R ID for awards recorded without one. Check both when usaspending_search_recipients returns both. Use returned IDs directly.';
 
 /** Describe the recipient hash and the attribution role it selects. */
-export const RECIPIENT_FILTER_DESCRIPTION = `recipient_id from usaspending_search_recipients: hexadecimal 8-4-4-4-12 hash plus -P, -C, or -R, case-insensitive. The hash is sent lowercase and the suffix uppercase; empty is unset. ${PARENT_RECIPIENT_SCOPE}`;
+export const RECIPIENT_FILTER_DESCRIPTION = `recipient_id from usaspending_search_recipients: hexadecimal 8-4-4-4-12 hash plus -P, -C, or -R, case-insensitive. The hash is sent lowercase and the suffix uppercase; blank is unset. ${PARENT_RECIPIENT_SCOPE}`;
 
 /** Disclose the attribution scope of an effective, normalized parent ID. */
 export function parentRecipientNotice(recipientId: string | undefined): string | undefined {
@@ -42,19 +41,21 @@ export function normalizeEffectiveFilters(
 ):
   | EffectiveFilters
   | { reason: 'invalid_keyword' | 'invalid_naics_code' | 'invalid_recipient_id'; message: string } {
-  if (f.keywords?.some((keyword) => keyword.length < 3))
+  const keywords = f.keywords?.filter((keyword) => keyword.trim().length > 0);
+  if (keywords?.some((keyword) => keyword.length < 3))
     return {
       reason: 'invalid_keyword',
       message:
-        'Effective keywords must contain at least three characters; whitespace is significant.',
+        'Effective keywords must contain at least three characters; whitespace-only entries are ignored, and whitespace in nonblank keywords is significant.',
     };
   const naics: string[] = [];
   for (const raw of f.naics_codes ?? []) {
     const text = raw.trim();
+    if (text.length === 0) continue;
     let digits = '';
-    let recognized = text.length > 0;
+    let recognized = true;
     let previousDigit = false;
-    let alphabetic = text.length > 0;
+    let alphabetic = true;
     for (let i = 0; i < text.length; i++) {
       const c = text.charCodeAt(i);
       const digit = c >= 48 && c <= 57;
@@ -88,7 +89,7 @@ export function normalizeEffectiveFilters(
       };
     naics.push(canonical);
   }
-  const recipient = f.recipient_id;
+  const recipient = f.recipient_id?.trim();
   if (
     recipient &&
     !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}-[pcr]$/i.test(recipient)
@@ -99,7 +100,7 @@ export function normalizeEffectiveFilters(
         'filters.recipient_id must be a hexadecimal 8-4-4-4-12 hash followed by -P, -C, or -R (case-insensitive) from usaspending_search_recipients.',
     };
   return {
-    ...(f.keywords?.length ? { keywords: f.keywords } : {}),
+    ...(keywords?.length ? { keywords } : {}),
     ...(naics.length ? { naics_codes: naics } : {}),
     ...(recipient
       ? {
@@ -166,6 +167,15 @@ export const ASSISTANCE_AWARD_TYPE_CODES: ReadonlySet<string> = new Set([
   ...AWARD_TYPE_CODES.loans,
   ...AWARD_TYPE_CODES.other,
 ]);
+
+/** Trims and uppercases award type codes, dropping blanks; returns undefined when none remain. */
+export function normalizeAwardTypeCodes(
+  codes: readonly string[] | undefined,
+): string[] | undefined {
+  if (!codes?.length) return undefined;
+  const normalized = codes.map((code) => code.trim().toUpperCase()).filter(Boolean);
+  return normalized.length ? normalized : undefined;
+}
 
 /**
  * Re-describes each field as a pointer to its top-level twin, for a tool that
@@ -306,10 +316,10 @@ const fpdsCodes = (item: string, description: string) =>
     .describe(description);
 
 /**
- * The contract filters, sent under these same upstream keys. Only
- * `usaspending_search_awards` spreads them (flat, and as pointer twins in its
- * nested `filters`); the analytics tools' `filters` stays without them. The rule
- * the three share sits once on award search's tool description.
+ * The contract filters, sent under these same upstream keys by
+ * `usaspending_search_awards` (flat, and as pointer twins in its nested
+ * `filters`) and the three spending analytics tools (`filters`). Each tool
+ * states the shared contract-only rule once in its tool description.
  */
 export const CONTRACT_FILTER_FIELDS = {
   extent_competed_type_codes: fpdsCodes(
@@ -326,22 +336,37 @@ export const CONTRACT_FILTER_FIELDS = {
   ),
 };
 
+/** Echo the contract filters sent, mirrored onto both response surfaces by enrichment. */
+export const CONTRACT_FILTER_ENRICHMENT = {
+  applied_extent_competed_type_codes: z
+    .string()
+    .optional()
+    .describe('Extent-competed codes sent, uppercased (comma-separated)'),
+  applied_set_aside_type_codes: z
+    .string()
+    .optional()
+    .describe('Set-aside codes sent, uppercased (comma-separated)'),
+  applied_contract_pricing_type_codes: z
+    .string()
+    .optional()
+    .describe('Contract pricing codes sent, uppercased (comma-separated)'),
+};
+
 type ContractFilterKey = keyof typeof CONTRACT_FILTER_FIELDS;
 
 const CONTRACT_FILTER_KEYS = Object.keys(CONTRACT_FILTER_FIELDS) as ContractFilterKey[];
 
+/** The contract filters as a call supplied them; an empty list is unset. */
+export type ContractFilterInput = { [K in ContractFilterKey]?: string[] | undefined };
+
 /** The contract filters as sent: uppercased, with an empty list dropped. */
-type ContractFilters = { [K in ContractFilterKey]?: string[] };
+export type ContractFilters = { [K in ContractFilterKey]?: string[] };
 
 /**
  * Upstream matches the codes case-sensitively, answering a lowercase one with
  * zero rows, and 422s on an empty list, so both are normalized away.
  */
-export function normalizeContractFilters(
-  f: {
-    [K in ContractFilterKey]?: string[] | undefined;
-  },
-): ContractFilters {
+export function normalizeContractFilters(f: ContractFilterInput): ContractFilters {
   const codes: ContractFilters = {};
   for (const key of CONTRACT_FILTER_KEYS) {
     const values = f[key];
@@ -350,7 +375,18 @@ export function normalizeContractFilters(
   return codes;
 }
 
-/** The contract filters sent, as the comma-joined `applied_*` echo award search carries. */
+/** Writes the contract filters into an upstream `filters` object under the endpoint's keys. */
+export function applyContractFilters(
+  filters: Record<string, unknown>,
+  contracts: ContractFilters,
+): void {
+  for (const key of CONTRACT_FILTER_KEYS) {
+    const values = contracts[key];
+    if (values) filters[key] = values;
+  }
+}
+
+/** The contract filters sent, as the comma-joined `applied_*` echo every tool carries. */
 export function contractFilterEcho(codes: ContractFilters): {
   applied_contract_pricing_type_codes?: string;
   applied_extent_competed_type_codes?: string;
@@ -478,32 +514,49 @@ export function describeLocationFilters(locations: LocationFilters): string[] {
 }
 
 /**
- * Upstream answers a code filter no award type in the call can carry with $0
- * and no message, so an analytics call is rejected when every effective award
- * type is one that cannot match. `awardTypeCodes` undefined means every type,
- * which always can; an unrecognized code is left for upstream to judge.
+ * Upstream answers a code or contract filter no award type in the call can carry
+ * with $0 and no message, so an analytics call is rejected when every effective
+ * award type is one that cannot match. `awardTypeCodes` undefined or all blank
+ * means every type, which always can; an unrecognized code is left for upstream
+ * to judge. `psc_codes` keeps precedence over `contract_filters` when both apply.
  * Returns the message for the first filter that cannot match, or `undefined`.
  */
 export function analyticsTypeMismatch(
   codes: CodeFilters,
   awardTypeCodes: readonly string[] | undefined,
   field: string,
-): { filter: 'assistance_listings' | 'psc_codes'; message: string } | undefined {
-  if (!awardTypeCodes?.length) return;
-  const list = `${field} [${awardTypeCodes.join(', ')}]`;
+  contracts?: ContractFilters,
+):
+  | { filter: 'assistance_listings' | 'psc_codes' | 'contract_filters'; message: string }
+  | undefined {
+  const normalized = normalizeAwardTypeCodes(awardTypeCodes);
+  if (!normalized) return;
+  const list = `${field} [${normalized.join(', ')}]`;
   if (
     codes.assistance_listings &&
-    awardTypeCodes.every((code) => PROCUREMENT_AWARD_TYPE_CODES.has(code))
+    normalized.every((code) => PROCUREMENT_AWARD_TYPE_CODES.has(code))
   ) {
     return {
       filter: 'assistance_listings',
       message: `assistance_listings match only assistance awards, but ${list} holds only contract and IDV codes, which carry no listings.`,
     };
   }
-  if (codes.psc_codes && awardTypeCodes.every((code) => ASSISTANCE_AWARD_TYPE_CODES.has(code))) {
+  if (codes.psc_codes && normalized.every((code) => ASSISTANCE_AWARD_TYPE_CODES.has(code))) {
     return {
       filter: 'psc_codes',
       message: `psc_codes match only contracts and IDVs, but ${list} holds only assistance codes, which carry no PSC.`,
+    };
+  }
+  const contractKeys = contracts
+    ? CONTRACT_FILTER_KEYS.filter((key) => contracts[key]?.length)
+    : [];
+  if (
+    contractKeys.length > 0 &&
+    normalized.every((code) => ASSISTANCE_AWARD_TYPE_CODES.has(code))
+  ) {
+    return {
+      filter: 'contract_filters',
+      message: `${contractKeys.join(', ')} match only contracts and IDVs, but ${list} holds only assistance codes, which carry no competition, set-aside, or pricing codes.`,
     };
   }
   return;
@@ -514,7 +567,9 @@ export function analyticsTypeMismatch(
  * category, over-time), and returns the time window it sent — padded, with a
  * lone start or end filled per {@link resolveDateRange} — so the calling tool
  * can echo exactly what was applied and disclose a filled bound, plus the code
- * filters it sent, normalized per {@link normalizeCodeFilters}.
+ * filters normalized per {@link normalizeCodeFilters}, the contract filters
+ * normalized per {@link normalizeContractFilters}, and `award_type_codes`
+ * normalized per {@link normalizeAwardTypeCodes}.
  */
 export function buildFilters(
   f?:
@@ -526,25 +581,30 @@ export function buildFilters(
         time_period_start?: string | undefined;
         time_period_end?: string | undefined;
       } & CodeFilterInput &
+        ContractFilterInput &
         AgencyFilters)
     | null,
 ): {
   filters: Record<string, unknown> & { award_type_codes?: readonly string[] };
   timePeriod: DateRange | undefined;
   codes: CodeFilters;
+  contracts: ContractFilters;
 } {
   const filters: Record<string, unknown> & { award_type_codes?: readonly string[] } = {};
-  if (!f) return { filters, timePeriod: undefined, codes: {} };
+  if (!f) return { filters, timePeriod: undefined, codes: {}, contracts: {} };
   if (f.keywords?.length) filters.keywords = f.keywords;
-  if (f.award_type_codes?.length) filters.award_type_codes = f.award_type_codes;
+  const awardTypeCodes = normalizeAwardTypeCodes(f.award_type_codes);
+  if (awardTypeCodes) filters.award_type_codes = awardTypeCodes;
   applyAgencyFilters(filters, f);
   if (f.recipient_id) filters.recipient_id = f.recipient_id;
   if (f.naics_codes?.length) filters.naics_codes = { require: f.naics_codes };
   const codes = normalizeCodeFilters(f);
   applyCodeFilters(filters, codes);
+  const contracts = normalizeContractFilters(f);
+  applyContractFilters(filters, contracts);
   const timePeriod = resolveDateRange(f.time_period_start, f.time_period_end);
   if (timePeriod) {
     filters.time_period = [{ start_date: timePeriod.start_date, end_date: timePeriod.end_date }];
   }
-  return { filters, timePeriod, codes };
+  return { filters, timePeriod, codes, contracts };
 }

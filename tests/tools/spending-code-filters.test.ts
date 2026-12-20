@@ -776,7 +776,7 @@ describe('tools/list advertises one schema per code filter on all four tools (#7
     'contract_pricing_type_codes',
   ] as const;
 
-  it('advertises the contract filters on award search alone, the nested twin pointing at the top level (#119)', () => {
+  it('advertises the contract filters on award search and all three analytics tools (#119, #150)', () => {
     const search = inputSchema(searchAwardsTool);
     for (const key of CONTRACT_KEYS) {
       const flat = search.properties![key]!;
@@ -784,19 +784,237 @@ describe('tools/list advertises one schema per code filter on all four tools (#7
       expect(flat.description).toContain('usaspending_get_award');
       expect(flat.items?.pattern).toBe('^[0-9A-Za-z]{1,8}$');
       expect(nested).toEqual({ ...flat, description: `Same as the top-level ${key}.` });
-    }
-    expect(searchAwardsTool.description).toContain('contract_filters_type_mismatch');
-    for (const { name, tool } of ANALYTICS) {
-      const properties = inputSchema(tool).properties!.filters!.properties!;
-      for (const key of CONTRACT_KEYS) {
-        expect({ name, key, advertised: key in properties }).toEqual({
+      for (const { name, tool } of ANALYTICS) {
+        expect({ name, node: inputSchema(tool).properties!.filters!.properties![key] }).toEqual({
           name,
-          key,
-          advertised: false,
+          node: flat,
         });
       }
     }
+    for (const tool of [searchAwardsTool, ...ANALYTICS.map((a) => a.tool)]) {
+      expect(tool.description).toContain('contract_filters_type_mismatch');
+    }
   });
+});
+
+describe('Analytics contract filters (#150) and normalized award_type_codes (#149)', () => {
+  const recoveryOf = (tool: AnalyticsCase['tool'], reason: string) =>
+    tool.errors?.find((e) => e.reason === reason)?.recovery;
+
+  it.each(ANALYTICS)(
+    '$name: sends uppercased contract filters, echoes applied_* on both surfaces, and drops empty lists',
+    async ({ endpoint, row, run }: AnalyticsCase) => {
+      answer(endpoint, row);
+      const result = await run({
+        filters: {
+          extent_competed_type_codes: ['c'],
+          set_aside_type_codes: ['sba'],
+          contract_pricing_type_codes: ['u', 'r', 'v'],
+        },
+      });
+
+      expect(result.isError).toBeFalsy();
+      const filters = await sentFilters();
+      expect(filters.extent_competed_type_codes).toEqual(['C']);
+      expect(filters.set_aside_type_codes).toEqual(['SBA']);
+      expect(filters.contract_pricing_type_codes).toEqual(['U', 'R', 'V']);
+      expect(result.structuredContent).toMatchObject({
+        applied_extent_competed_type_codes: 'C',
+        applied_set_aside_type_codes: 'SBA',
+        applied_contract_pricing_type_codes: 'U, R, V',
+      });
+      const text = textOf(result);
+      expect(text).toContain('applied_extent_competed_type_codes');
+      expect(text).toContain('SBA');
+      expect(text).toContain('U, R, V');
+
+      answer(endpoint, row);
+      const emptyResult = await run({
+        filters: {
+          keywords: ['bridge'],
+          extent_competed_type_codes: [],
+          set_aside_type_codes: [],
+          contract_pricing_type_codes: [],
+        },
+      });
+      expect(emptyResult.isError).toBeFalsy();
+      const secondSent = await sentFilters(1);
+      expect(secondSent).not.toHaveProperty('extent_competed_type_codes');
+      expect(secondSent).not.toHaveProperty('set_aside_type_codes');
+      expect(secondSent).not.toHaveProperty('contract_pricing_type_codes');
+      expect(emptyResult.structuredContent).not.toHaveProperty(
+        'applied_extent_competed_type_codes',
+      );
+      expect(emptyResult.structuredContent).not.toHaveProperty('applied_set_aside_type_codes');
+      expect(emptyResult.structuredContent).not.toHaveProperty(
+        'applied_contract_pricing_type_codes',
+      );
+    },
+  );
+
+  it.each(ANALYTICS)(
+    '$name: empty-result notice names active contract filters on both surfaces',
+    async ({ endpoint, empty, run }: AnalyticsCase) => {
+      answer(endpoint, empty);
+      const result = await run({
+        filters: {
+          extent_competed_type_codes: ['c'],
+          set_aside_type_codes: ['sba'],
+          contract_pricing_type_codes: ['u', 'v'],
+        },
+      });
+
+      expect(result.isError).toBeFalsy();
+      const notice = (result.structuredContent as { notice?: string }).notice;
+      expect(notice).toContain('extent_competed_type_codes=C');
+      expect(notice).toContain('set_aside_type_codes=SBA');
+      expect(notice).toContain('contract_pricing_type_codes=U,V');
+      expect(textOf(result)).toContain('contract_pricing_type_codes=U,V');
+    },
+  );
+
+  it.each(ANALYTICS)(
+    '$name: rejects contract filters with assistance-only award_type_codes (including lowercase #149) before I/O',
+    async ({ tool, run }: AnalyticsCase) => {
+      const result = await run({
+        filters: {
+          award_type_codes: ['02', 'f001'],
+          extent_competed_type_codes: ['C'],
+        },
+      });
+
+      expect(result.isError).toBe(true);
+      expect(http.calls).toHaveLength(0);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: -32007,
+          message:
+            'extent_competed_type_codes match only contracts and IDVs, but filters.award_type_codes [02, F001] holds only assistance codes, which carry no competition, set-aside, or pricing codes.',
+          data: {
+            reason: 'contract_filters_type_mismatch',
+            recovery: { hint: recoveryOf(tool, 'contract_filters_type_mismatch') },
+          },
+        },
+      });
+      expect(textOf(result)).toContain('(reason contract_filters_type_mismatch · not retryable)');
+    },
+  );
+
+  it.each(ANALYTICS)(
+    '$name: psc_codes_type_mismatch keeps precedence over contract_filters_type_mismatch',
+    async ({ run }: AnalyticsCase) => {
+      const result = await run({
+        filters: {
+          award_type_codes: ['02', '03'],
+          psc_codes: ['Y1NE'],
+          extent_competed_type_codes: ['C'],
+        },
+      });
+
+      expect(result.isError).toBe(true);
+      expect(http.calls).toHaveLength(0);
+      expect(result.structuredContent).toMatchObject({
+        error: { data: { reason: 'psc_codes_type_mismatch' } },
+      });
+    },
+  );
+
+  it.each(ANALYTICS)(
+    '$name: allows contract filters with mixed contract and assistance award_type_codes',
+    async ({ endpoint, row, run }: AnalyticsCase) => {
+      answer(endpoint, row);
+      const result = await run({
+        filters: {
+          award_type_codes: ['a', '02'],
+          extent_competed_type_codes: ['c'],
+        },
+      });
+
+      expect(result.isError).toBeFalsy();
+      expect(await sentFilters()).toMatchObject({
+        award_type_codes: ['A', '02'],
+        extent_competed_type_codes: ['C'],
+      });
+      expect(result.structuredContent).toMatchObject({
+        applied_award_type_codes: 'A, 02',
+        applied_extent_competed_type_codes: 'C',
+      });
+    },
+  );
+
+  it.each(ANALYTICS)(
+    '$name: rejects invalid FPDS contract code at Zod validation before I/O',
+    async ({ run }: AnalyticsCase) => {
+      const result = await run({
+        filters: { extent_competed_type_codes: ['TOO-LONG!'] },
+      });
+      expect(result.isError).toBe(true);
+      expect(http.calls).toHaveLength(0);
+      expect(result.structuredContent).toMatchObject({
+        error: { code: -32602, data: { reason: 'invalid_arguments' } },
+      });
+    },
+  );
+
+  it('usaspending_spending_by_geography: a lone contract filter keeps applied_award_type_default unset', async () => {
+    answer(ANALYTICS[1].endpoint, ANALYTICS[1].row);
+    const result = await ANALYTICS[1].run({
+      filters: { extent_competed_type_codes: ['c'] },
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(await sentFilters()).toEqual({ extent_competed_type_codes: ['C'] });
+    expect(result.structuredContent).not.toHaveProperty('applied_award_type_default');
+  });
+
+  it.each([ANALYTICS[1], ANALYTICS[2]])(
+    '$name: subawards=true forwards contract filters and discloses prime-recipient matching for recipient_types (#150, #145)',
+    async ({ endpoint, row, run, tool }: AnalyticsCase) => {
+      answer(endpoint, row);
+      const result = await run({
+        subawards: true,
+        filters: {
+          extent_competed_type_codes: ['c'],
+          recipient_types: ['nonprofit'],
+        },
+      });
+
+      expect(result.isError).toBeFalsy();
+      expect(await http.calls[0]!.request.clone().json()).toMatchObject({
+        subawards: true,
+        filters: {
+          extent_competed_type_codes: ['C'],
+          recipient_type_names: ['nonprofit'],
+        },
+      });
+      expect(result.structuredContent).toMatchObject({
+        applied_subawards: true,
+        applied_extent_competed_type_codes: 'C',
+        applied_recipient_types: 'nonprofit',
+        notice: expect.stringContaining('prime recipient'),
+      });
+      expect(markdownText(textOf(result))).toContain('prime recipient');
+      expect(inputSchema(tool).properties!.subawards?.description).toContain('prime recipient');
+    },
+  );
+
+  it.each(ANALYTICS)(
+    '$name: lowercase procurement award_type_codes still trigger assistance_listings_type_mismatch (#149)',
+    async ({ run }: AnalyticsCase) => {
+      const result = await run({
+        filters: { award_type_codes: ['a', ' idv_b '], assistance_listings: ['15.507'] },
+      });
+
+      expect(result.isError).toBe(true);
+      expect(http.calls).toHaveLength(0);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          message: expect.stringContaining('[A, IDV_B]'),
+          data: { reason: 'assistance_listings_type_mismatch' },
+        },
+      });
+    },
+  );
 });
 
 describe('award_type_codes descriptions name every award type code under its group', () => {
@@ -813,5 +1031,36 @@ describe('award_type_codes descriptions name every award type code under its gro
 
   it.each(SITES)('$name', ({ node }) => {
     expect(node().award_type_codes?.description).toContain(GROUPED);
+  });
+});
+
+describe('recipient_types descriptions disclose subaward mode only on tools that accept subawards (#145)', () => {
+  it.each([
+    {
+      name: 'usaspending_search_awards',
+      description: () => inputSchema(searchAwardsTool).properties!.recipient_types?.description,
+    },
+    {
+      name: 'usaspending_spending_by_geography',
+      description: () =>
+        inputSchema(ANALYTICS[1].tool).properties!.filters!.properties!.recipient_types
+          ?.description,
+    },
+    {
+      name: 'usaspending_spending_over_time',
+      description: () =>
+        inputSchema(ANALYTICS[2].tool).properties!.filters!.properties!.recipient_types
+          ?.description,
+    },
+  ])('$name discloses prime-recipient matching in subaward mode', ({ description }) => {
+    expect(description()).toContain('subawards: true');
+    expect(description()).toContain('prime recipient');
+  });
+
+  it('usaspending_spending_by_category omits subaward mode wording because it has no subawards input', () => {
+    const desc = inputSchema(ANALYTICS[0].tool).properties!.filters!.properties!.recipient_types
+      ?.description;
+    expect(desc).toBeDefined();
+    expect(desc).not.toMatch(/subawards?/i);
   });
 });

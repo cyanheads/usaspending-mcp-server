@@ -418,7 +418,11 @@ describe('spendingByCategoryTool limit above the 100 cap (#99)', () => {
     const notice = (result.structuredContent as { notice?: string }).notice;
     expect(notice).toContain('limit 500 exceeds the per-call maximum of 100');
     expect(notice).toContain('time_period_end');
-    expect(notice).toContain('No psc data matched the filters (psc_codes=ZZ)');
+    expect(notice).toContain(
+      'Page 1 returned no results. The API did not supply a total match count.',
+    );
+    expect(notice).toContain('psc_codes=ZZ');
+    expect(notice).not.toContain('No psc data matched');
   });
 
   it('reports no clamp at the cap', async () => {
@@ -601,5 +605,69 @@ describe('spendingByCategoryTool', () => {
     const text = (spendingByCategoryTool.format!(output)[0] as { text: string }).text;
     expect(text).toContain('**Total items:** ~50');
     expect(text).not.toContain(' of ~');
+  });
+});
+
+describe('spendingByCategoryTool exhausted pages (#146)', () => {
+  it('emits a page-only empty notice on page 2+ without claiming zero matches or echoing page-1 hints', async () => {
+    mockSpendingByCategory.mockResolvedValueOnce({
+      results: [],
+      page_metadata: { page: 99, hasNext: false },
+    });
+    const result = await runToolContract(spendingByCategoryTool, {
+      category: 'awarding_agency',
+      filters: { ...FY2025_CONTRACTS, psc_codes: ['Y1NE'] },
+      page: 99,
+    });
+
+    expect(result.isError).toBeFalsy();
+    const expected = 'Page 99 returned no results. The API did not supply a total match count.';
+    const notice = (result.structuredContent as { notice?: string }).notice;
+    expect(notice).toBe(expected);
+    expect(notice).not.toContain('No awarding_agency data matched');
+    expect(notice).not.toContain('psc_codes=Y1NE');
+    expect(markdownText(textOf(result))).toContain(expected);
+    expect(markdownText(textOf(result))).not.toContain('No awarding_agency data matched');
+  });
+
+  it('appends the category and active filter hint on empty page 1 without total', async () => {
+    mockSpendingByCategory.mockResolvedValueOnce({
+      results: [],
+      page_metadata: { page: 1, hasNext: false },
+    });
+    const result = await runToolContract(spendingByCategoryTool, {
+      category: 'awarding_agency',
+      filters: { ...FY2025_CONTRACTS, extent_competed_type_codes: ['c'] },
+      page: 1,
+    });
+
+    expect(result.isError).toBeFalsy();
+    const notice = (result.structuredContent as { notice?: string }).notice;
+    expect(notice).toContain(
+      'Page 1 returned no results. The API did not supply a total match count.',
+    );
+    expect(notice).toContain('extent_competed_type_codes=C');
+    expect(notice).toContain('awarding_agency');
+    expect(notice).not.toContain('No awarding_agency data matched');
+    expect(markdownText(textOf(result))).toContain('extent_competed_type_codes=C');
+  });
+
+  it('reports past-the-end notice when total is known and positive', async () => {
+    mockSpendingByCategory.mockResolvedValueOnce({
+      results: [],
+      page_metadata: { page: 2, hasNext: false, total: 5 },
+    });
+    const result = await runToolContract(spendingByCategoryTool, {
+      category: 'naics',
+      filters: FY2025_CONTRACTS,
+      limit: 10,
+      page: 2,
+    });
+
+    expect(result.isError).toBeFalsy();
+    const expected =
+      'Page 2 is past the end of the 5 matching results. Request an earlier page with the same filters.';
+    expect((result.structuredContent as { notice?: string }).notice).toBe(expected);
+    expect(markdownText(textOf(result))).toContain(expected);
   });
 });

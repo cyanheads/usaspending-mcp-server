@@ -24,6 +24,7 @@ import {
   awardScopeEcho,
   describeAwardScope,
   resolveAwardScope,
+  subawardRecipientTypesNotice,
 } from './award-scope-filters.js';
 import {
   ANALYTICS_DATE_FIELDS,
@@ -39,11 +40,16 @@ import {
   applyLocationFilters,
   buildFilters,
   CODE_FILTER_FIELDS,
+  CONTRACT_FILTER_ENRICHMENT,
+  CONTRACT_FILTER_FIELDS,
   codeFilterEcho,
+  contractFilterEcho,
   describeCodeFilters,
+  describeContractFilters,
   describeLocationFilters,
   LOCATION_FILTER_FIELDS,
   locationFilterEcho,
+  normalizeAwardTypeCodes,
   normalizeEffectiveFilters,
   parentRecipientNotice,
   RECIPIENT_FILTER_DESCRIPTION,
@@ -57,7 +63,7 @@ const DEFAULT_AWARD_TYPE_CODES = AWARD_TYPE_CODES.contracts;
 export const spendingOverTimeTool = tool('usaspending_spending_over_time', {
   title: 'Spending Over Time',
   description:
-    'Fetch aggregated federal obligation amounts grouped by fiscal year, fiscal quarter, or fiscal month. All grouping is relative to the US government fiscal year (Oct–Sep), so fiscal month 1 is October, not January. Filter by award type, agency, recipient, keyword, NAICS code, Assistance Listing, PSC, DEF code, or location (place of performance or recipient) to trace spending trends in a specific area; award types default to contracts. Returns per-period totals and optional breakdowns by award category (contracts, grants, direct payments, IDVs, loans, other).',
+    'Fetch aggregated federal obligation amounts grouped by fiscal year, fiscal quarter, or fiscal month. All grouping is relative to the US government fiscal year (Oct–Sep), so fiscal month 1 is October, not January. Filter by award type, agency, recipient, keyword, NAICS code, Assistance Listing, PSC, DEF code, extent competed, set-aside, contract pricing, or location (place of performance or recipient) to trace spending trends in a specific area; award types default to contracts. The contract filters extent_competed_type_codes, set_aside_type_codes, and contract_pricing_type_codes take the FPDS codes usaspending_get_award returns: 1–8 letters or digits, sent uppercased; an empty list is unset, several values match any of them, and an unknown code matches nothing. Only contracts and IDVs carry these codes, so a call whose award types are all assistance codes is rejected as contract_filters_type_mismatch. Returns per-period totals and optional breakdowns by award category (contracts, grants, direct payments, IDVs, loans, other).',
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: true },
 
   input: z.object({
@@ -72,7 +78,7 @@ export const spendingOverTimeTool = tool('usaspending_spending_over_time', {
           .array(z.string())
           .optional()
           .describe(
-            'Full-text keyword filters; each effective term needs at least three characters, including significant whitespace',
+            'Full-text keyword filters; each effective term needs at least three characters (whitespace-only entries are ignored, and whitespace in nonblank keywords is significant)',
           ),
         award_type_codes: z
           .array(z.string())
@@ -89,6 +95,7 @@ export const spendingOverTimeTool = tool('usaspending_spending_over_time', {
             'NAICS codes: canonical 2, 4, or 6 digits; recognized ASCII integer aliases normalize whitespace, plus, leading zeros and digit underscores; unclassified spellings remain provider-validated',
           ),
         ...CODE_FILTER_FIELDS,
+        ...CONTRACT_FILTER_FIELDS,
         ...AWARD_SCOPE_FILTER_FIELDS,
         recipient_name: ANALYTICS_RECIPIENT_NAME_FIELD,
         ...LOCATION_FILTER_FIELDS,
@@ -106,13 +113,17 @@ export const spendingOverTimeTool = tool('usaspending_spending_over_time', {
       ),
     subawards: z
       .boolean()
-      .default(false)
+      .optional()
       .describe(
-        'Aggregate subaward data instead of prime award data. Use filters.recipient_name to search subaward recipients. USAspending rejects filters.recipient_id in this mode.',
+        "Aggregate subaward data instead of prime award data. Defaults to false (prime awards). Use filters.recipient_name to search subaward recipients; filters.recipient_id is rejected as subaward_recipient_id_unsupported in subaward mode. In subaward mode, filters.recipient_types matches the prime recipient's business categories (USAspending offers no sub-awardee business-category filter).",
       ),
   }),
 
   output: z.object({
+    applied_subawards: z
+      .boolean()
+      .optional()
+      .describe('Whether the explicitly requested subaward mode was applied.'),
     group: z.string().describe('Time grouping used'),
     results: z
       .array(
@@ -204,6 +215,7 @@ export const spendingOverTimeTool = tool('usaspending_spending_over_time', {
       .string()
       .optional()
       .describe('DEF codes sent, uppercased (comma-separated)'),
+    ...CONTRACT_FILTER_ENRICHMENT,
     applied_location: z
       .string()
       .optional()
@@ -226,7 +238,7 @@ export const spendingOverTimeTool = tool('usaspending_spending_over_time', {
       .string()
       .optional()
       .describe(
-        'Discloses effective award-type and parent recipient attribution scope, composes any filled time-window bound, and names active code, recipient, and location filters when no periods are returned.',
+        'Discloses effective award-type and parent recipient attribution scope, prime-recipient matching when subawards is paired with recipient_types, composes any filled time-window bound, and names active code, contract, recipient, and location filters when no periods are returned.',
       ),
   },
 
@@ -240,7 +252,8 @@ export const spendingOverTimeTool = tool('usaspending_spending_over_time', {
       code: JsonRpcErrorCode.ValidationError,
       when: 'An effective keyword has fewer than three characters.',
       retryable: false,
-      recovery: 'Supply keywords of at least three characters; whitespace is significant.',
+      recovery:
+        'Supply keywords of at least three characters; whitespace-only entries are ignored, and whitespace in nonblank keywords is significant.',
     },
     {
       reason: 'invalid_naics_code',
@@ -257,6 +270,14 @@ export const spendingOverTimeTool = tool('usaspending_spending_over_time', {
       retryable: false,
       recovery:
         'Use recipient_id from usaspending_search_recipients: hexadecimal 8-4-4-4-12 hash followed by -P, -C, or -R (case-insensitive).',
+    },
+    {
+      reason: 'subaward_recipient_id_unsupported',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'subawards is true and filters.recipient_id is active.',
+      retryable: false,
+      recovery:
+        'Use filters.recipient_name to filter subaward recipients, or omit filters.recipient_id / set subawards to false.',
     },
     {
       reason: 'invalid_federal_account',
@@ -330,22 +351,38 @@ export const spendingOverTimeTool = tool('usaspending_spending_over_time', {
       recovery:
         'Add contracts A/B/C/D or IDVs IDV_A/IDV_B/IDV_B_A/IDV_B_B/IDV_B_C/IDV_C/IDV_D/IDV_E to filters.award_type_codes, or leave award_type_codes out to use the contract default.',
     },
+    {
+      reason: 'contract_filters_type_mismatch',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'filters.extent_competed_type_codes, filters.set_aside_type_codes, or filters.contract_pricing_type_codes was given while every code in filters.award_type_codes is an assistance code.',
+      retryable: false,
+      recovery:
+        'Add contracts A/B/C/D or IDVs IDV_A/IDV_B/IDV_B_A/IDV_B_B/IDV_B_C/IDV_C/IDV_D/IDV_E to filters.award_type_codes, leave award_type_codes out to use the contract default, or drop the contract filters.',
+    },
   ],
 
   async handler(input, ctx) {
     ctx.log.info('usaspending_spending_over_time', { group: input.group });
     const svc = getUSASpendingService();
 
-    const supplied = input.filters?.award_type_codes;
-    const awardTypeCodes = supplied?.length ? supplied : DEFAULT_AWARD_TYPE_CODES;
+    const supplied = normalizeAwardTypeCodes(input.filters?.award_type_codes);
+    const awardTypeCodes = supplied ?? DEFAULT_AWARD_TYPE_CODES;
     const effective = normalizeEffectiveFilters(input.filters ?? {});
     if ('reason' in effective) throw ctx.fail(effective.reason, effective.message);
+    if (input.subawards === true && effective.recipient_id) {
+      throw ctx.fail(
+        'subaward_recipient_id_unsupported',
+        'filters.recipient_id is not supported when subawards is true. Use filters.recipient_name to search subaward recipients.',
+      );
+    }
     const located = resolveLocationFilters(input.filters ?? {});
     if (!located.ok) throw ctx.fail('invalid_location', located.message);
     const { locations } = located;
-    const { filters, timePeriod, codes } = buildFilters({
+    const { filters, timePeriod, codes, contracts } = buildFilters({
       ...input.filters,
-      ...effective,
+      keywords: effective.keywords,
+      naics_codes: effective.naics_codes,
+      recipient_id: effective.recipient_id,
       award_type_codes: awardTypeCodes,
     });
     applyLocationFilters(filters, locations);
@@ -363,11 +400,16 @@ export const spendingOverTimeTool = tool('usaspending_spending_over_time', {
       throw ctx.fail('date_before_earliest', beforeFloor);
     }
     /**
-     * Upstream answers a code filter no award type here can carry with $0 and no
+     * Upstream answers a code or contract filter no award type here can carry with $0 and no
      * message — the contract default included, so a lone assistance_listings fails.
      */
-    const mismatch = analyticsTypeMismatch(codes, awardTypeCodes, 'filters.award_type_codes');
-    const defaultNote = supplied?.length
+    const mismatch = analyticsTypeMismatch(
+      codes,
+      awardTypeCodes,
+      'filters.award_type_codes',
+      contracts,
+    );
+    const defaultNote = supplied
       ? ''
       : ' filters.award_type_codes defaults to contracts when omitted.';
     if (mismatch?.filter === 'assistance_listings') {
@@ -376,10 +418,13 @@ export const spendingOverTimeTool = tool('usaspending_spending_over_time', {
     if (mismatch?.filter === 'psc_codes') {
       throw ctx.fail('psc_codes_type_mismatch', mismatch.message);
     }
+    if (mismatch?.filter === 'contract_filters') {
+      throw ctx.fail('contract_filters_type_mismatch', mismatch.message);
+    }
     const agencies = await resolveAgencyFilters(svc, input.filters, ctx);
     applyAgencyFilters(filters, agencies.names);
     const data = await svc.spendingOverTime(
-      { group: input.group, filters, subawards: input.subawards },
+      { group: input.group, filters, subawards: input.subawards ?? false },
       ctx,
     );
 
@@ -409,18 +454,17 @@ export const spendingOverTimeTool = tool('usaspending_spending_over_time', {
 
     ctx.enrich({
       applied_award_type_codes: awardTypeCodes.join(', '),
-      ...(!supplied?.length ? { applied_award_type_default: 'contracts' as const } : {}),
+      ...(!supplied ? { applied_award_type_default: 'contracts' as const } : {}),
       time_group: input.group,
       period_count: results.length,
-      ...(input.filters?.keywords?.length
-        ? { applied_keywords: input.filters.keywords.join(', ') }
-        : {}),
+      ...(effective.keywords?.length ? { applied_keywords: effective.keywords.join(', ') } : {}),
       ...agencyFilterEcho(agencies.names),
       ...(effective.recipient_id ? { applied_recipient_id: effective.recipient_id } : {}),
       ...(effective.naics_codes?.length
         ? { applied_naics_codes: effective.naics_codes.join(', ') }
         : {}),
       ...codeFilterEcho(codes),
+      ...contractFilterEcho(contracts),
       ...awardScopeEcho(awardScope),
       ...locationFilterEcho(locations),
       ...(timePeriod
@@ -434,12 +478,17 @@ export const spendingOverTimeTool = tool('usaspending_spending_over_time', {
     // enrich.notice is last-wins, so every notice source joins into one string.
     const notices = [
       ...agencies.notices,
-      `Totals and every breakdown are restricted to award type codes ${awardTypeCodes.join(', ')}${!supplied?.length ? ' (contract default)' : ''}; excluded categories are not agency-wide zero spending.`,
+      `Totals and every breakdown are restricted to award type codes ${awardTypeCodes.join(', ')}${!supplied ? ' (contract default)' : ''}; excluded categories are not agency-wide zero spending.`,
       filledBoundNotice(timePeriod, ANALYTICS_DATE_FIELDS),
       parentRecipientNotice(effective.recipient_id),
+      subawardRecipientTypesNotice(input.subawards === true, awardScope.recipient_types),
     ];
     if (results.length === 0) {
-      const codeParts = [...describeCodeFilters(codes), ...describeAgencyFilters(agencies.names)];
+      const codeParts = [
+        ...describeCodeFilters(codes),
+        ...describeContractFilters(contracts),
+        ...describeAgencyFilters(agencies.names),
+      ];
       if (effective.recipient_id) codeParts.push(`recipient_id=${effective.recipient_id}`);
       codeParts.push(...describeAwardScope(awardScope));
       codeParts.push(...describeLocationFilters(locations));
@@ -450,12 +499,20 @@ export const spendingOverTimeTool = tool('usaspending_spending_over_time', {
     const notice = notices.filter(Boolean).join(' ');
     if (notice) ctx.enrich.notice(notice);
 
-    return { group: input.group, results, total_periods: results.length };
+    return {
+      ...(input.subawards !== undefined ? { applied_subawards: input.subawards } : {}),
+      group: input.group,
+      results,
+      total_periods: results.length,
+    };
   },
 
   format: (result) => {
     const lines: string[] = [
       `## Spending Over Time (${escapeMarkdownInline(result.group)})`,
+      ...(result.applied_subawards !== undefined
+        ? [`**applied_subawards:** ${result.applied_subawards}`]
+        : []),
       `**Periods:** ${escapeMarkdownInline(String(result.total_periods))}`,
     ];
 

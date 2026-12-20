@@ -640,3 +640,123 @@ describe('spendingByGeographyTool limit has no maximum (#99)', () => {
     expect(mockSpendingByGeography).not.toHaveBeenCalled();
   });
 });
+
+describe('spendingByGeographyTool subawards echo, recipient_id guard, and recipient_types notice (#148, #145)', () => {
+  const VALID_RECIPIENT_ID = '8a3a5525-3218-a488-db0e-4823241ceb90-C';
+
+  it('echoes applied_subawards=true on both surfaces and forwards subawards=true', async () => {
+    mockSpendingByGeography.mockReset();
+    mockSpendingByGeography.mockResolvedValueOnce({ results: [LIVE_STATE_ROW] });
+
+    const result = await runGeo({ geo_layer: 'state', subawards: true });
+
+    expect(result.isError).toBeFalsy();
+    expect(mockSpendingByGeography.mock.lastCall?.[0]).toMatchObject({ subawards: true });
+    expect(result.structuredContent).toMatchObject({ applied_subawards: true });
+    expect(textOf(result)).toContain('**applied_subawards:** true');
+  });
+
+  it('echoes applied_subawards=false only when subawards=false was explicitly supplied', async () => {
+    mockSpendingByGeography.mockReset();
+    mockSpendingByGeography.mockResolvedValueOnce({ results: [LIVE_STATE_ROW] });
+
+    const explicitFalse = await runGeo({ geo_layer: 'state', subawards: false });
+    expect(explicitFalse.isError).toBeFalsy();
+    expect(mockSpendingByGeography.mock.lastCall?.[0]).toMatchObject({ subawards: false });
+    expect(explicitFalse.structuredContent).toMatchObject({ applied_subawards: false });
+    expect(textOf(explicitFalse)).toContain('**applied_subawards:** false');
+
+    mockSpendingByGeography.mockResolvedValueOnce({ results: [LIVE_STATE_ROW] });
+    const omitted = await runGeo({ geo_layer: 'state' });
+    expect(omitted.isError).toBeFalsy();
+    expect(mockSpendingByGeography.mock.lastCall?.[0]).toMatchObject({ subawards: false });
+    expect(omitted.structuredContent).not.toHaveProperty('applied_subawards');
+    expect(textOf(omitted)).not.toContain('applied_subawards');
+  });
+
+  it('rejects subawards=true with active recipient_id before I/O as subaward_recipient_id_unsupported', async () => {
+    mockSpendingByGeography.mockReset();
+    const result = await runGeo({
+      geo_layer: 'state',
+      subawards: true,
+      filters: { recipient_id: VALID_RECIPIENT_ID },
+    });
+
+    expect(result.isError).toBe(true);
+    expect(mockSpendingByGeography).not.toHaveBeenCalled();
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: -32007,
+        data: {
+          reason: 'subaward_recipient_id_unsupported',
+          recovery: { hint: expect.stringContaining('filters.recipient_name') },
+        },
+      },
+    });
+    expect(textOf(result)).toContain('subaward_recipient_id_unsupported');
+  });
+
+  it('fails invalid_recipient_id before subaward_recipient_id_unsupported for malformed recipient_id', async () => {
+    mockSpendingByGeography.mockReset();
+    const result = await runGeo({
+      geo_layer: 'state',
+      subawards: true,
+      filters: { recipient_id: 'not-a-valid-hash' },
+    });
+
+    expect(result.isError).toBe(true);
+    expect(mockSpendingByGeography).not.toHaveBeenCalled();
+    expect(result.structuredContent).toMatchObject({
+      error: { data: { reason: 'invalid_recipient_id' } },
+    });
+  });
+
+  it('allows subawards=true with blank recipient_id as unset, and prime mode with valid recipient_id', async () => {
+    mockSpendingByGeography.mockReset();
+    mockSpendingByGeography.mockResolvedValueOnce({ results: [LIVE_STATE_ROW] });
+    const blankRes = await runGeo({
+      geo_layer: 'state',
+      subawards: true,
+      filters: { recipient_id: '   ' },
+    });
+    expect(blankRes.isError).toBeFalsy();
+    expect(mockSpendingByGeography.mock.lastCall?.[0].filters).not.toHaveProperty('recipient_id');
+
+    mockSpendingByGeography.mockResolvedValueOnce({ results: [LIVE_STATE_ROW] });
+    const primeRes = await runGeo({
+      geo_layer: 'state',
+      subawards: false,
+      filters: { recipient_id: VALID_RECIPIENT_ID },
+    });
+    expect(primeRes.isError).toBeFalsy();
+    expect(mockSpendingByGeography.mock.lastCall?.[0].filters).toMatchObject({
+      recipient_id: VALID_RECIPIENT_ID,
+    });
+  });
+
+  it('emits prime-recipient notice when subawards=true is paired with recipient_types, and omits it otherwise (#145)', async () => {
+    mockSpendingByGeography.mockReset();
+    mockSpendingByGeography.mockResolvedValueOnce({ results: [LIVE_STATE_ROW] });
+    const paired = await runGeo({
+      geo_layer: 'state',
+      subawards: true,
+      filters: { ...DOI_FY2025, recipient_types: ['nonprofit'] },
+    });
+    expect(paired.isError).toBeFalsy();
+    expect(paired.structuredContent).toMatchObject({
+      applied_subawards: true,
+      applied_recipient_types: 'nonprofit',
+      notice: expect.stringContaining('prime recipient'),
+    });
+    expect(textOf(paired)).toContain('prime recipient');
+
+    mockSpendingByGeography.mockResolvedValueOnce({ results: [LIVE_STATE_ROW] });
+    const prime = await runGeo({
+      geo_layer: 'state',
+      filters: { ...DOI_FY2025, recipient_types: ['nonprofit'] },
+    });
+    expect((prime.structuredContent as { notice?: string }).notice ?? '').not.toContain(
+      'prime recipient',
+    );
+  });
+});

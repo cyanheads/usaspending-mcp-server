@@ -130,6 +130,7 @@ describe('usaspending_search_awards points each nested twin at its top-level fie
   /** Each nested field and the top-level field it repeats, as a dotted path. */
   const TWIN_OF: Record<string, string> = {
     keywords: 'keyword',
+    award_ids: 'award_ids',
     award_type_codes: 'award_type_codes',
     agency_name: 'agency_name',
     funding_agency_name: 'funding_agency_name',

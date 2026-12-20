@@ -1265,3 +1265,78 @@ describe('disasterSpendingTool breakdown totals (#63)', () => {
     }
   });
 });
+
+describe('disasterSpendingTool award_type_codes normalization (#149)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('passes uppercase award_type_codes through to breakdowns and marks them ignored on overview', async () => {
+    mockGetDisasterByAgency.mockResolvedValueOnce({
+      results: [{ id: '1', code: '097', description: 'DoD', obligation: 100 }],
+      page_metadata: { hasNext: false, page: 1, total: 1, limit: 10 },
+    });
+    await runToolContract(disasterSpendingTool, {
+      dimension: 'agency',
+      filters: { def_codes: ['L'], award_type_codes: ['A', 'B'] },
+    });
+    const body = mockGetDisasterByAgency.mock.calls[0]?.[1] as {
+      filter?: { award_type_codes?: string[] };
+    };
+    expect(body.filter?.award_type_codes).toEqual(['A', 'B']);
+
+    mockGetDisasterOverview.mockResolvedValueOnce({ total_budget_authority: 1, spending: {} });
+    const overview = await runToolContract(disasterSpendingTool, {
+      dimension: 'overview',
+      filters: { award_type_codes: ['A'] },
+    });
+    expect((overview.structuredContent as { notice?: string }).notice).toContain(
+      'Ignored for dimension "overview": filters.award_type_codes.',
+    );
+  });
+
+  it('trims, uppercases, and drops blank award_type_codes before upstream breakdown requests', async () => {
+    mockGetDisasterByAgency.mockResolvedValueOnce({
+      results: [{ id: '1', code: '097', description: 'DoD', obligation: 100 }],
+      page_metadata: { hasNext: false, page: 1, total: 1, limit: 10 },
+    });
+    await runToolContract(disasterSpendingTool, {
+      dimension: 'agency',
+      filters: { def_codes: ['L'], award_type_codes: [' a ', '', 'idv_a', '   ', 'zz'] },
+    });
+    const agencyBody = mockGetDisasterByAgency.mock.calls[0]?.[1] as {
+      filter?: { award_type_codes?: string[] };
+    };
+    expect(agencyBody.filter?.award_type_codes).toEqual(['A', 'IDV_A', 'ZZ']);
+
+    mockGetDisasterByGeography.mockResolvedValueOnce({
+      results: [{ shape_code: 'WA', display_name: 'Washington', amount: 50 }],
+    });
+    await runToolContract(disasterSpendingTool, {
+      dimension: 'geography',
+      filters: { def_codes: ['L'], award_type_codes: ['   ', ''] },
+    });
+    const geoBody = mockGetDisasterByGeography.mock.calls[0]?.[0] as {
+      filter?: Record<string, unknown>;
+    };
+    expect(geoBody.filter).toEqual({ def_codes: ['L'] });
+  });
+
+  it('ignores all-blank award_type_codes on overview without a bogus ignored notice, while lowercase still triggers one', async () => {
+    mockGetDisasterOverview.mockResolvedValueOnce({ total_budget_authority: 1, spending: {} });
+    const blankOverview = await runToolContract(disasterSpendingTool, {
+      dimension: 'overview',
+      filters: { award_type_codes: ['   ', ''] },
+    });
+    expect((blankOverview.structuredContent as { notice?: string }).notice).toBeUndefined();
+
+    mockGetDisasterOverview.mockResolvedValueOnce({ total_budget_authority: 1, spending: {} });
+    const lowerOverview = await runToolContract(disasterSpendingTool, {
+      dimension: 'overview',
+      filters: { award_type_codes: ['a'] },
+    });
+    expect((lowerOverview.structuredContent as { notice?: string }).notice).toContain(
+      'Ignored for dimension "overview": filters.award_type_codes.',
+    );
+  });
+});

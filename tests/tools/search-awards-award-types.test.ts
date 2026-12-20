@@ -823,3 +823,74 @@ describe('usaspending_search_awards — the total and group counts (#114, #125)'
     },
   );
 });
+
+describe('usaspending_search_awards — award_type_codes normalization (#149)', () => {
+  it('trims, drops blanks, and uppercases flat and nested award_type_codes before upstream requests', async () => {
+    answer();
+    const flat = await run({ award_type_codes: [' a ', '  ', 'b', 'c', 'd'] });
+    expect(flat.isError).toBeFalsy();
+    expect((await sentBody()).filters.award_type_codes).toEqual(['A', 'B', 'C', 'D']);
+    expect(flat.structuredContent).toMatchObject({ applied_award_type_codes: 'A, B, C, D' });
+
+    http.reset();
+    answer();
+    const fallback = await run({
+      award_type_codes: ['f003'],
+      filters: { award_type_codes: ['', '   '] },
+    });
+    expect(fallback.isError).toBeFalsy();
+    const fallbackBody = await sentBody();
+    expect(fallbackBody.filters.award_type_codes).toEqual(['F003']);
+    expect(fallbackBody.sort).toBe('Loan Value');
+    expect(fallbackBody.fields).toEqual(expect.arrayContaining(['Loan Value', 'Subsidy Cost']));
+
+    http.reset();
+    answer();
+    const allBlankFlat = await run({ award_type_codes: ['   ', ''] });
+    expect(allBlankFlat.isError).toBeFalsy();
+    expect((await sentBody()).filters.award_type_codes).toEqual(['A', 'B', 'C', 'D']);
+  });
+
+  it('applies loan defaults, IDV sort rules, and type-mismatch checks to lowercase codes before I/O', async () => {
+    answer();
+    const loan = await run({ award_type_codes: ['f003'] });
+    expect(loan.isError).toBeFalsy();
+    expect((await sentBody()).sort).toBe('Loan Value');
+
+    http.reset();
+    const idvSort = await run({ award_type_codes: ['idv_a'], sort: 'End Date' });
+    expect(idvSort.structuredContent).toMatchObject({
+      error: { data: { reason: 'unsupported_sort' } },
+    });
+
+    const pscMismatch = await run({ award_type_codes: ['f001'], psc_codes: ['Y1NE'] });
+    expect(pscMismatch.structuredContent).toMatchObject({
+      error: { data: { reason: 'psc_codes_type_mismatch' } },
+    });
+
+    const contractMismatch = await run({
+      filters: { award_type_codes: ['f001'] },
+      set_aside_type_codes: ['SBA'],
+    });
+    expect(contractMismatch.structuredContent).toMatchObject({
+      error: { data: { reason: 'contract_filters_type_mismatch' } },
+    });
+
+    const listingMismatch = await run({
+      award_type_codes: ['a'],
+      assistance_listings: ['93.866'],
+    });
+    expect(listingMismatch.structuredContent).toMatchObject({
+      error: { data: { reason: 'assistance_listings_type_mismatch' } },
+    });
+    expect(http.calls).toHaveLength(0);
+  });
+
+  it('forwards unknown nonblank codes uppercased to upstream', async () => {
+    answer();
+    const unknown = await run({ award_type_codes: [' xyz '] });
+    expect(unknown.isError).toBeFalsy();
+    expect((await sentBody()).filters.award_type_codes).toEqual(['XYZ']);
+    expect(callsTo(COUNT_ENDPOINT)).toHaveLength(0);
+  });
+});

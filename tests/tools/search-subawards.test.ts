@@ -485,4 +485,159 @@ describe('cross-prime award search', () => {
       true,
     );
   });
+
+  it('discloses prime-recipient matching for recipient_types in subaward mode (#145)', async () => {
+    const second = {
+      ...primary,
+      'Sub-Award ID': '4500301814',
+      'Sub-Award Amount': 125_000,
+      'Sub-Award Date': '2025-05-08',
+      'Prime Award ID': 'FA880219C0001',
+      'Prime Recipient Name': 'THE AEROSPACE CORPORATION',
+      prime_award_generated_internal_id: 'CONT_AWD_FA880219C0001_9700_-NONE-_-NONE-',
+    };
+    answer(search, { results: [primary, second], page_metadata: { page: 1, hasNext: false } });
+    answer(count, { spending_level: 'subawards', results: { subcontracts: 2, subgrants: 0 } });
+
+    for (const args of [
+      { subawards: true, recipient_name: 'Palantir', recipient_types: ['nonprofit'] },
+      {
+        subawards: true,
+        filters: { recipient_name: 'Palantir', recipient_types: ['nonprofit'] },
+      },
+    ]) {
+      const result = await run(args);
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        applied_recipient_types: 'nonprofit',
+        notice: expect.stringContaining(
+          "In subaward mode, recipient_types filters the prime recipient's business categories rather than the sub-awardee's",
+        ),
+      });
+      const text = textOf(result);
+      expect(text).toContain('**applied_recipient_types:** `nonprofit`');
+      expect(text).toContain(
+        "In subaward mode, recipient_types filters the prime recipient's business categories rather than the sub-awardee's",
+      );
+    }
+
+    expect(searchAwardsTool.input.shape.subawards.description).toContain(
+      'recipient_types filters the prime recipient',
+    );
+    expect(searchAwardsTool.enrichment?.notice?.description).toContain('prime-recipient');
+  });
+
+  it('omits the prime-recipient subaward notice when recipient_types is unset or in prime mode (#145)', async () => {
+    answer(search, { results: [primary], page_metadata: { page: 1, hasNext: false } });
+    answer(count, {
+      results: {
+        subcontracts: 1,
+        subgrants: 0,
+        contracts: 1,
+        idvs: 0,
+        grants: 0,
+        direct_payments: 0,
+        loans: 0,
+        other: 0,
+      },
+    });
+
+    const subNoTypes = await run({ subawards: true, recipient_types: [] });
+    const primeWithTypes = await run({ subawards: false, recipient_types: ['nonprofit'] });
+    for (const result of [subNoTypes, primeWithTypes]) {
+      expect(result.isError).toBeFalsy();
+      const notice = (result.structuredContent as { notice?: string }).notice ?? '';
+      expect(notice).not.toContain('sub-awardee business-category filter');
+      expect(textOf(result)).not.toContain('sub-awardee business-category filter');
+    }
+  });
+
+  it('forwards normalized award_ids to subaward search and count and names them when empty (#151)', async () => {
+    answer(search, { results: [primary], page_metadata: { page: 1, hasNext: false } });
+    answer(count, { spending_level: 'subawards', results: { subcontracts: 6429, subgrants: 0 } });
+
+    const hit = await run({
+      subawards: true,
+      award_ids: ['  N0002417C2117  ', '   ', ''],
+      limit: 1,
+    });
+    expect(hit.isError).toBeFalsy();
+    const expectedFilters = {
+      award_type_codes: ['A', 'B', 'C', 'D'],
+      award_ids: ['N0002417C2117'],
+    };
+    expect(await requestBody(search)).toMatchObject({
+      spending_level: 'subawards',
+      filters: expectedFilters,
+    });
+    expect(await requestBody(count)).toEqual({
+      spending_level: 'subawards',
+      filters: expectedFilters,
+    });
+    expect(hit.structuredContent).toMatchObject({ applied_award_ids: 'N0002417C2117' });
+    expect(textOf(hit)).toContain('**applied_award_ids:** `N0002417C2117`');
+
+    http.reset();
+    answer(search, { results: [], page_metadata: { page: 1, hasNext: false } });
+    answer(count, { spending_level: 'subawards', results: { subcontracts: 0, subgrants: 0 } });
+    const miss = await run({ subawards: true, award_ids: ['n0002417c2117'] });
+    expect(miss.structuredContent).toMatchObject({
+      applied_award_ids: 'n0002417c2117',
+      notice: expect.stringContaining('award_ids=n0002417c2117'),
+    });
+  });
+
+  it('treats blank last_record_sort_value as unset in subaward mode while still rejecting nonblank cursors (#147)', async () => {
+    answer(search, { results: [primary], page_metadata: { page: 1, hasNext: false } });
+    answer(count, { spending_level: 'subawards', results: { subcontracts: 1, subgrants: 0 } });
+
+    for (const blank of ['', '   ']) {
+      const ok = await run({ subawards: true, last_record_sort_value: blank });
+      expect(ok.isError).toBeFalsy();
+    }
+    const nonblank = await run({ subawards: true, last_record_sort_value: 'None' });
+    expect(nonblank.isError).toBe(true);
+    expect(nonblank.structuredContent).toMatchObject({
+      error: { data: { reason: 'subaward_cursor_unsupported' } },
+    });
+  });
+
+  it('normalizes lowercase award_type_codes in subaward mode before class checks and bucket selection (#149)', async () => {
+    answer(search, { results: [primary], page_metadata: { page: 1, hasNext: true } });
+    answer(count, { results: { subcontracts: 200, subgrants: 300 } });
+
+    const ok = await run({ subawards: true, limit: 1, award_type_codes: [' a ', ' ', 'idv_a'] });
+    expect(ok.isError).toBeFalsy();
+    expect(await requestBody(search)).toMatchObject({
+      filters: { award_type_codes: ['A', 'IDV_A'] },
+    });
+    expect(await requestBody(count)).toEqual({
+      spending_level: 'subawards',
+      filters: { award_type_codes: ['A', 'IDV_A'] },
+    });
+    expect(outputOf(ok).page_metadata.total).toBe(200);
+
+    http.reset();
+    answer(search, { results: [primary], page_metadata: { page: 1, hasNext: true } });
+    answer(count, { results: { subcontracts: 200, subgrants: 300 } });
+    const subgrants = await run({
+      subawards: true,
+      limit: 1,
+      filters: { award_type_codes: ['02', 'f010'] },
+    });
+    expect(subgrants.isError).toBeFalsy();
+    expect(await requestBody(count)).toEqual({
+      spending_level: 'subawards',
+      filters: { award_type_codes: ['02', 'F010'] },
+    });
+    expect(outputOf(subgrants).page_metadata.total).toBe(300);
+
+    http.reset();
+    const mismatch = await run({ subawards: true, filters: { award_type_codes: ['d', 'f008'] } });
+    expect(mismatch.isError).toBe(true);
+    expect(mismatch.structuredContent).toMatchObject({
+      error: { data: { reason: 'subaward_type_class_mismatch' } },
+    });
+    expect(http.calls).toHaveLength(0);
+  });
 });

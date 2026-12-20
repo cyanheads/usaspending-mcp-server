@@ -18,10 +18,10 @@ import {
 import {
   ANALYTICS_RECIPIENT_NAME_FIELD,
   AWARD_SCOPE_FILTER_ENRICHMENT,
-  AWARD_SCOPE_FILTER_FIELDS,
   applyAwardScope,
   awardScopeEcho,
   describeAwardScope,
+  PRIME_AWARD_SCOPE_FILTER_FIELDS,
   resolveAwardScope,
 } from './award-scope-filters.js';
 import { countLimit, LimitClampSchema, limitClampTrailer } from './count-limit.js';
@@ -39,8 +39,12 @@ import {
   applyLocationFilters,
   buildFilters,
   CODE_FILTER_FIELDS,
+  CONTRACT_FILTER_ENRICHMENT,
+  CONTRACT_FILTER_FIELDS,
   codeFilterEcho,
+  contractFilterEcho,
   describeCodeFilters,
+  describeContractFilters,
   describeLocationFilters,
   LOCATION_FILTER_FIELDS,
   locationFilterEcho,
@@ -50,7 +54,7 @@ import {
   resolveLocationFilters,
 } from './filters.js';
 import { formatCurrency } from './formatting.js';
-import { formatPaginationLine } from './pagination.js';
+import { emptyPageNotice, formatPaginationLine } from './pagination.js';
 
 /** Upstream's page maximum; one above it answers HTTP 422. */
 const LIMIT = countLimit({ tool: 'usaspending_spending_by_category', default: 10, cap: 100 });
@@ -58,7 +62,7 @@ const LIMIT = countLimit({ tool: 'usaspending_spending_by_category', default: 10
 export const spendingByCategoryTool = tool('usaspending_spending_by_category', {
   title: 'Spending by Category',
   description:
-    'Aggregate federal spending grouped by a specific dimension: NAICS industry code, PSC product/service code, awarding or funding agency or subagency, CFDA assistance program, recipient, federal account, or Disaster Emergency Fund Code (DEF). Returns top items with obligation amounts — useful for trend and breakdown analysis. Filter by keyword, award type, agency, recipient, NAICS code, Assistance Listing, PSC, DEF code, place of performance or recipient location, or date range. federal_account and defc amounts are whole transaction obligations, counted under every federal account or DEF code the award carries, so rows overlap and never sum to a total; on defc, filters.def_codes selects awards but the rows still list every code those awards carry. Chain NAICS, PSC, CFDA, and DEF codes back into these filters, into usaspending_search_awards filters, or into usaspending_autocomplete_filters lookups; a federal_account code (AGENCY-MAIN, e.g. 047-4534) opens in usaspending_get_federal_account. Agency rows carry agency_slug, which opens the agency in usaspending_get_agency — on a subagency row, its parent department. recipient_duns rows carry recipient_id, which opens the recipient profile in usaspending_get_recipient, and uei.',
+    'Aggregate federal spending grouped by a specific dimension: NAICS industry code, PSC product/service code, awarding or funding agency or subagency, CFDA assistance program, recipient, federal account, or Disaster Emergency Fund Code (DEF). Returns top items with obligation amounts — useful for trend and breakdown analysis. Filter by keyword, award type, agency, recipient, NAICS code, Assistance Listing, PSC, DEF code, extent competed, set-aside, contract pricing, place of performance or recipient location, or date range. The contract filters extent_competed_type_codes, set_aside_type_codes, and contract_pricing_type_codes take the FPDS codes usaspending_get_award returns: 1–8 letters or digits, sent uppercased; an empty list is unset, several values match any of them, and an unknown code matches nothing. Only contracts and IDVs carry these codes, so a call whose award types are all assistance codes is rejected as contract_filters_type_mismatch. federal_account and defc amounts are whole transaction obligations, counted under every federal account or DEF code the award carries, so rows overlap and never sum to a total; on defc, filters.def_codes selects awards but the rows still list every code those awards carry. Chain NAICS, PSC, CFDA, and DEF codes back into these filters, into usaspending_search_awards filters, or into usaspending_autocomplete_filters lookups; a federal_account code (AGENCY-MAIN, e.g. 047-4534) opens in usaspending_get_federal_account. Agency rows carry agency_slug, which opens the agency in usaspending_get_agency — on a subagency row, its parent department. recipient_duns rows carry recipient_id, which opens the recipient profile in usaspending_get_recipient, and uei.',
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: true },
 
   input: z.object({
@@ -84,7 +88,7 @@ export const spendingByCategoryTool = tool('usaspending_spending_by_category', {
           .array(z.string())
           .optional()
           .describe(
-            'Full-text keyword filters; each effective term needs at least three characters, including significant whitespace',
+            'Full-text keyword filters; each effective term needs at least three characters (whitespace-only entries are ignored, and whitespace in nonblank keywords is significant)',
           ),
         award_type_codes: z
           .array(z.string())
@@ -99,7 +103,8 @@ export const spendingByCategoryTool = tool('usaspending_spending_by_category', {
             'NAICS codes: canonical 2, 4, or 6 digits; recognized ASCII integer aliases normalize whitespace, plus, leading zeros and digit underscores; unclassified spellings remain provider-validated',
           ),
         ...CODE_FILTER_FIELDS,
-        ...AWARD_SCOPE_FILTER_FIELDS,
+        ...CONTRACT_FILTER_FIELDS,
+        ...PRIME_AWARD_SCOPE_FILTER_FIELDS,
         recipient_name: ANALYTICS_RECIPIENT_NAME_FIELD,
         ...LOCATION_FILTER_FIELDS,
         time_period_start: optionalIsoDate(
@@ -205,6 +210,7 @@ export const spendingByCategoryTool = tool('usaspending_spending_by_category', {
       .string()
       .optional()
       .describe('DEF codes sent, uppercased (comma-separated)'),
+    ...CONTRACT_FILTER_ENRICHMENT,
     applied_location: z
       .string()
       .optional()
@@ -228,7 +234,7 @@ export const spendingByCategoryTool = tool('usaspending_spending_by_category', {
       .string()
       .optional()
       .describe(
-        'Discloses a reduced limit, the use of available coverage without a date filter or any filled date bound, and parent recipient attribution scope. On empty results, names active scope filters and how to broaden them.',
+        'Discloses a reduced limit, the use of available coverage without a date filter or any filled date bound, and parent recipient attribution scope. On an empty page, reports the empty page without assuming zero matches; on page 1 without a total (or with total 0), names active scope filters and how to broaden them.',
       ),
   },
 
@@ -243,7 +249,8 @@ export const spendingByCategoryTool = tool('usaspending_spending_by_category', {
       code: JsonRpcErrorCode.ValidationError,
       when: 'An effective keyword has fewer than three characters.',
       retryable: false,
-      recovery: 'Supply keywords of at least three characters; whitespace is significant.',
+      recovery:
+        'Supply keywords of at least three characters; whitespace-only entries are ignored, and whitespace in nonblank keywords is significant.',
     },
     {
       reason: 'invalid_naics_code',
@@ -333,6 +340,14 @@ export const spendingByCategoryTool = tool('usaspending_spending_by_category', {
       recovery:
         'Add contracts A/B/C/D or IDVs IDV_A/IDV_B/IDV_B_A/IDV_B_B/IDV_B_C/IDV_C/IDV_D/IDV_E to filters.award_type_codes, or leave award_type_codes out to cover every award type.',
     },
+    {
+      reason: 'contract_filters_type_mismatch',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'filters.extent_competed_type_codes, filters.set_aside_type_codes, or filters.contract_pricing_type_codes was given while every code in filters.award_type_codes is an assistance code.',
+      retryable: false,
+      recovery:
+        'Add contracts A/B/C/D or IDVs IDV_A/IDV_B/IDV_B_A/IDV_B_B/IDV_B_C/IDV_C/IDV_D/IDV_E to filters.award_type_codes, leave award_type_codes out to cover every award type, or drop the contract filters.',
+    },
   ],
 
   async handler(input, ctx) {
@@ -349,7 +364,12 @@ export const spendingByCategoryTool = tool('usaspending_spending_by_category', {
     const located = resolveLocationFilters(input.filters ?? {});
     if (!located.ok) throw ctx.fail('invalid_location', located.message);
     const { locations } = located;
-    const { filters, timePeriod, codes } = buildFilters({ ...input.filters, ...effective });
+    const { filters, timePeriod, codes, contracts } = buildFilters({
+      ...input.filters,
+      keywords: effective.keywords,
+      naics_codes: effective.naics_codes,
+      recipient_id: effective.recipient_id,
+    });
     applyLocationFilters(filters, locations);
     const scoped = resolveAwardScope(input.filters ?? {});
     if ('reason' in scoped) throw ctx.fail(scoped.reason, scoped.message);
@@ -364,17 +384,21 @@ export const spendingByCategoryTool = tool('usaspending_spending_by_category', {
     if (beforeFloor) {
       throw ctx.fail('date_before_earliest', beforeFloor);
     }
-    // Upstream answers a code filter no award type here can carry with $0 and no message.
+    // Upstream answers a code or contract filter no award type here can carry with $0 and no message.
     const mismatch = analyticsTypeMismatch(
       codes,
-      input.filters?.award_type_codes,
+      filters.award_type_codes,
       'filters.award_type_codes',
+      contracts,
     );
     if (mismatch?.filter === 'assistance_listings') {
       throw ctx.fail('assistance_listings_type_mismatch', mismatch.message);
     }
     if (mismatch?.filter === 'psc_codes') {
       throw ctx.fail('psc_codes_type_mismatch', mismatch.message);
+    }
+    if (mismatch?.filter === 'contract_filters') {
+      throw ctx.fail('contract_filters_type_mismatch', mismatch.message);
     }
     const agencies = await resolveAgencyFilters(svc, input.filters, ctx);
     applyAgencyFilters(filters, agencies.names);
@@ -413,9 +437,7 @@ export const spendingByCategoryTool = tool('usaspending_spending_by_category', {
     ctx.enrich({
       page: page_metadata.page,
       has_next: page_metadata.has_next,
-      ...(input.filters?.keywords?.length
-        ? { applied_keywords: input.filters.keywords.join(', ') }
-        : {}),
+      ...(effective.keywords?.length ? { applied_keywords: effective.keywords.join(', ') } : {}),
       ...agencyFilterEcho(agencies.names),
       ...(effective.recipient_id ? { applied_recipient_id: effective.recipient_id } : {}),
       ...(filters.award_type_codes
@@ -425,6 +447,7 @@ export const spendingByCategoryTool = tool('usaspending_spending_by_category', {
         ? { applied_naics_codes: effective.naics_codes.join(', ') }
         : {}),
       ...codeFilterEcho(codes),
+      ...contractFilterEcho(contracts),
       ...awardScopeEcho(awardScope),
       ...locationFilterEcho(locations),
       ...(timePeriod
@@ -443,13 +466,24 @@ export const spendingByCategoryTool = tool('usaspending_spending_by_category', {
       parentRecipientNotice(effective.recipient_id),
     ];
     if (results.length === 0) {
-      const codeParts = [...describeCodeFilters(codes), ...describeAgencyFilters(agencies.names)];
+      const codeParts = [
+        ...describeCodeFilters(codes),
+        ...describeContractFilters(contracts),
+        ...describeAgencyFilters(agencies.names),
+      ];
       if (effective.recipient_id) codeParts.push(`recipient_id=${effective.recipient_id}`);
       codeParts.push(...describeAwardScope(awardScope));
       codeParts.push(...describeLocationFilters(locations));
+      const filterClause = codeParts.length ? ` (${codeParts.join(', ')})` : '';
+      const zeroNotice = `No ${input.category} data matched the filters${filterClause}. Try broadening filters or selecting a different category.`;
       notices.push(
-        `No ${input.category} data matched the filters${codeParts.length ? ` (${codeParts.join(', ')})` : ''}. Try broadening filters or selecting a different category.`,
+        emptyPageNotice(page_metadata.page, limit.applied, page_metadata.total, zeroNotice),
       );
+      if (page_metadata.total === undefined && page_metadata.page === 1) {
+        notices.push(
+          `Try broadening filters${filterClause} or selecting a different category than ${input.category}.`,
+        );
+      }
     }
     const notice = notices.filter(Boolean).join(' ');
     if (notice) ctx.enrich.notice(notice);

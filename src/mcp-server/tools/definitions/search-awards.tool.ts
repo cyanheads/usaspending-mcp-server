@@ -1,5 +1,5 @@
 /**
- * @fileoverview Tool to search federal awards by keyword, recipient, agency, award type,
+ * @fileoverview Tool to search federal awards by keyword, award ID, recipient, agency, award type,
  * NAICS, Assistance Listing, PSC, or DEF code, contract competition, set-aside, or
  * pricing code, place of performance or recipient location, or date range.
  * @module mcp-server/tools/definitions/search-awards.tool
@@ -28,6 +28,7 @@ import {
   awardScopeEcho,
   describeAwardScope,
   resolveAwardScope,
+  subawardRecipientTypesNotice,
 } from './award-scope-filters.js';
 import { countLimit, LimitClampSchema, limitClampTrailer } from './count-limit.js';
 import {
@@ -46,8 +47,10 @@ import {
   AWARD_TYPE_CODES,
   AWARD_TYPE_GROUP_LIST,
   applyCodeFilters,
+  applyContractFilters,
   applyLocationFilters,
   CODE_FILTER_FIELDS,
+  CONTRACT_FILTER_ENRICHMENT,
   CONTRACT_FILTER_FIELDS,
   codeFilterEcho,
   contractFilterEcho,
@@ -57,6 +60,7 @@ import {
   locationFilterEcho,
   NESTED_LOCATION_FILTER_FIELDS,
   nestedTwins,
+  normalizeAwardTypeCodes,
   normalizeCodeFilters,
   normalizeContractFilters,
   normalizeEffectiveFilters,
@@ -271,9 +275,29 @@ function knownTotalGuidance(page: number, limit: number, total: number): string 
   return parts.join(' ');
 }
 
+/**
+ * Whole award identifiers (contract PIID, grant FAIN, or assistance URI),
+ * declared flat and as a pointer twin in `filters`. Award-search-only.
+ */
+const AWARD_IDS_FIELD = {
+  award_ids: z
+    .array(z.string())
+    .optional()
+    .describe(
+      'Filter by whole award identifiers (contract PIID, grant FAIN, or assistance URI), matched exactly and case-sensitively. Several values match any listed award; surrounding whitespace is trimmed and blank entries are ignored while preserving letter case. In subaward mode, filters by prime award identifier.',
+    ),
+};
+
+/** Trims award IDs and drops blank entries while preserving letter case; returns undefined when none remain. */
+function normalizeAwardIds(ids: readonly string[] | undefined): string[] | undefined {
+  if (!ids?.length) return undefined;
+  const normalized = ids.map((id) => id.trim()).filter(Boolean);
+  return normalized.length ? normalized : undefined;
+}
+
 export const searchAwardsTool = tool('usaspending_search_awards', {
   title: 'Search Federal Awards',
-  description: `Search federal awards by keyword, recipient, agency, award type, federal account, recipient business type, NAICS code, assistance listing (CFDA) number, PSC, DEF code, extent competed, set-aside, contract pricing, location, or date range. Location filters by place of performance (location_filter, or filters.place_of_performance_location, which overrides it) or by where the recipient is based (filters.recipient_location). The contract filters extent_competed_type_codes, set_aside_type_codes, and contract_pricing_type_codes take the FPDS codes usaspending_get_award returns: 1–8 letters or digits, sent uppercased; an empty list is unset, several values match any of them, and an unknown code matches nothing. Only contracts and IDVs carry these codes, so a call whose award types include an assistance code is rejected as contract_filters_type_mismatch. Prime search returns ranked award summaries including recipient names, amounts, awarding agencies, and generated award IDs for use with usaspending_get_award; loan rows carry loan value, subsidy cost, and issue date in place of award amount and dates. Rows carry the recipient_id that opens usaspending_get_recipient, and the recipient UEI, when upstream has them; page_metadata.total counts every match for the call's filters and award_type_codes. Set subawards to true to search across primes by subaward recipient. Pass prime_award_generated_internal_id to usaspending_get_award or usaspending_get_award_subawards. Use page numbers for subawards and narrow the filters beyond the page-number window. Prime page numbers reach results up to a ${MAX_PAGE_OFFSET.toLocaleString()}-result offset (page × limit); past it, continue with last_record_sort_value and last_record_unique_id from page_metadata, which the upstream returns only while page × limit is under ${CURSOR_WINDOW_OFFSET.toLocaleString()}, so capture the pair before then. With both cursor fields supplied, page is ignored. Award types: A/B/C/D = contracts, IDV_A–IDV_E = IDVs, 02/03/04/05/F001/F002 = grants, 06/10/F006/F007 = direct payments, 07/08/F003/F004 = loans, 09/11/-1/F005/F008/F009/F010 = other assistance. Dates must be ISO 8601 (YYYY-MM-DD). Earliest data: 2007-10-01 via search API. DoD contracts have a 90-day publication lag.`,
+  description: `Search federal awards by keyword, award ID, recipient, agency, award type, federal account, recipient business type, NAICS code, assistance listing (CFDA) number, PSC, DEF code, extent competed, set-aside, contract pricing, location, or date range. Location filters by place of performance (location_filter, or filters.place_of_performance_location, which overrides it) or by where the recipient is based (filters.recipient_location). The contract filters extent_competed_type_codes, set_aside_type_codes, and contract_pricing_type_codes take the FPDS codes usaspending_get_award returns: 1–8 letters or digits, sent uppercased; an empty list is unset, several values match any of them, and an unknown code matches nothing. Only contracts and IDVs carry these codes, so a call whose award types include an assistance code is rejected as contract_filters_type_mismatch. Prime search returns ranked award summaries including recipient names, amounts, awarding agencies, and generated award IDs for use with usaspending_get_award; loan rows carry loan value, subsidy cost, and issue date in place of award amount and dates. Rows carry the recipient_id that opens usaspending_get_recipient, and the recipient UEI, when upstream has them; page_metadata.total counts every match for the call's filters and award_type_codes. Set subawards to true to search across primes by subaward recipient. Pass prime_award_generated_internal_id to usaspending_get_award or usaspending_get_award_subawards. Use page numbers for subawards and narrow the filters beyond the page-number window. Prime page numbers reach results up to a ${MAX_PAGE_OFFSET.toLocaleString()}-result offset (page × limit); past it, continue with last_record_sort_value and last_record_unique_id from page_metadata, which the upstream returns only while page × limit is under ${CURSOR_WINDOW_OFFSET.toLocaleString()}, so capture the pair before then. With both cursor fields supplied, page is ignored. Award types: A/B/C/D = contracts, IDV_A–IDV_E = IDVs, 02/03/04/05/F001/F002 = grants, 06/10/F006/F007 = direct payments, 07/08/F003/F004 = loans, 09/11/-1/F005/F008/F009/F010 = other assistance. Dates must be ISO 8601 (YYYY-MM-DD). Earliest data: 2007-10-01 via search API. DoD contracts have a 90-day publication lag.`,
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: true },
 
   input: z.object({
@@ -281,14 +305,15 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
       .boolean()
       .optional()
       .describe(
-        'Search across prime awards for subawards when true. Defaults to false (prime awards). In subaward mode, recipient_name matches the sub-awardee, and only page-number pagination is supported.',
+        'Search across prime awards for subawards when true. Defaults to false (prime awards). In subaward mode, recipient_name matches the sub-awardee, recipient_types filters the prime recipient (USAspending offers no sub-awardee business-category filter), and only page-number pagination is supported.',
       ),
     keyword: z
       .string()
       .optional()
       .describe(
-        'Full-text search across award descriptions, recipient names, and place names; effective keywords need at least three characters without trimming; empty is unset',
+        'Full-text search across award descriptions, recipient names, and place names; effective keywords need at least three characters without trimming; blank (empty or whitespace-only) is unset.',
       ),
+    ...AWARD_IDS_FIELD,
     award_type_codes: z
       .array(z.string())
       .min(1)
@@ -301,7 +326,7 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
       .string()
       .optional()
       .describe(
-        "Filter by recipient name (partial match); matches the sub-awardee in subaward mode. Maps to this endpoint's recipient_search_text. This endpoint has no recipient_id filter — use usaspending_search_recipients to look up a recipient by name.",
+        'Filter by recipient name, UEI, or DUNS text (partial match); matches the sub-awardee in subaward mode. A blank string is unset. This endpoint has no recipient_id filter — use usaspending_search_recipients to look up a recipient by name.',
       ),
     naics_codes: z
       .array(z.string())
@@ -355,6 +380,7 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
           .array(z.string())
           .optional()
           .describe('Same as the top-level keyword, as a list of terms.'),
+        ...nestedTwins(AWARD_IDS_FIELD),
         award_type_codes: z
           .array(z.string())
           .optional()
@@ -372,7 +398,7 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
       .strict()
       .optional()
       .describe(
-        "Optional analytics-style filter object mirroring the shape the spending analytics tools accept, for reusing one filter set across tools. A nonempty value here wins over its top-level counterpart per field; an empty list, a blank string, or an all-blank location falls back to the top-level value. recipient_id is rejected — this endpoint silently ignores it; filter by recipient via recipient_name. The three contract filters are award search's alone; the analytics tools reject them.",
+        "Optional analytics-style filter object mirroring the shape the spending analytics tools accept, for reusing one filter set across tools. A nonempty value here wins over its top-level counterpart per field; an empty list, a blank string, or an all-blank location falls back to the top-level value. recipient_id is rejected — this endpoint silently ignores it; filter by recipient via recipient_name. award_ids is award search's alone; the analytics tools reject it.",
       ),
   }),
 
@@ -527,6 +553,10 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
         'Notices the USAspending API returned with this response — e.g. a supplied filter it ignored because this endpoint does not support it. Every successful response also carries a standing advisory that search covers 2007-10-01 onward; that advisory is boilerplate, not a verdict on the dates requested. Present whenever the API returns any messages.',
       ),
     applied_keyword: z.string().optional().describe('Keyword filter applied to this search'),
+    applied_award_ids: z
+      .string()
+      .optional()
+      .describe('Award IDs sent, comma-separated (case-preserved)'),
     ...AWARD_SCOPE_FILTER_ENRICHMENT,
     applied_award_type_codes: z.string().describe('Award type codes sent, comma-separated'),
     ...AGENCY_FILTER_ENRICHMENT,
@@ -546,18 +576,7 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
       .string()
       .optional()
       .describe('DEF codes sent, uppercased (comma-separated)'),
-    applied_extent_competed_type_codes: z
-      .string()
-      .optional()
-      .describe('Extent-competed codes sent, uppercased (comma-separated)'),
-    applied_set_aside_type_codes: z
-      .string()
-      .optional()
-      .describe('Set-aside codes sent, uppercased (comma-separated)'),
-    applied_contract_pricing_type_codes: z
-      .string()
-      .optional()
-      .describe('Contract pricing codes sent, uppercased (comma-separated)'),
+    ...CONTRACT_FILTER_ENRICHMENT,
     applied_location: z
       .string()
       .optional()
@@ -587,7 +606,7 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
       .string()
       .optional()
       .describe(
-        'A reduced limit, how to page on, the use of available coverage without a date filter or any filled date bound, active filters on an empty page, other award-type groups with matches and their award_type_codes, and any section that failed to load. Absent when none applies.',
+        'A reduced limit, how to page on, the use of available coverage without a date filter or any filled date bound, prime-recipient matching when subawards is paired with recipient_types, active filters on an empty page, other award-type groups with matches and their award_type_codes, and any section that failed to load. Absent when none applies.',
       ),
   },
 
@@ -645,7 +664,8 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
       code: JsonRpcErrorCode.ValidationError,
       when: 'An effective keyword has fewer than three characters.',
       retryable: false,
-      recovery: 'Supply keywords of at least three characters; whitespace is significant.',
+      recovery:
+        'Supply keywords of at least three characters; whitespace-only entries are ignored, and whitespace in nonblank keywords is significant.',
     },
     {
       reason: 'invalid_naics_code',
@@ -772,7 +792,11 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
 
     // Keyset pagination: both cursor values must be supplied together, else the lone
     // value would be silently dropped. When present, the cursor supersedes `page`.
-    const hasSortValue = input.last_record_sort_value !== undefined;
+    // Blank sort values are treated as unset while nonblank values (including "None") stay verbatim.
+    const lastRecordSortValue = input.last_record_sort_value?.trim()
+      ? input.last_record_sort_value
+      : undefined;
+    const hasSortValue = lastRecordSortValue !== undefined;
     const hasUniqueId = input.last_record_unique_id !== undefined;
     if (input.subawards && (hasSortValue || hasUniqueId)) {
       throw ctx.fail(
@@ -810,15 +834,15 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
      * `messages` as unused).
      */
     const f = input.filters;
-    const mergedKeywords =
-      f?.keywords && f.keywords.length > 0
-        ? f.keywords
-        : input.keyword
-          ? [input.keyword]
-          : undefined;
-    const awardTypeCodes = f?.award_type_codes?.length
-      ? f.award_type_codes
-      : input.award_type_codes;
+    const nestedKeywords = f?.keywords?.filter((keyword) => keyword.trim().length > 0);
+    const mergedKeywords = nestedKeywords?.length
+      ? nestedKeywords
+      : input.keyword?.trim()
+        ? [input.keyword]
+        : undefined;
+    const awardIds = normalizeAwardIds(f?.award_ids) ?? normalizeAwardIds(input.award_ids);
+    const awardTypeCodes = normalizeAwardTypeCodes(f?.award_type_codes) ??
+      normalizeAwardTypeCodes(input.award_type_codes) ?? [...AWARD_TYPE_CODES.contracts];
     let subawardBucket: SubawardCountBucket | undefined;
     if (input.subawards) {
       const procurement = awardTypeCodes.some((code) => PROCUREMENT_AWARD_TYPE_CODES.has(code));
@@ -834,7 +858,7 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
       if (awardTypeCodes.every((code) => ASSISTANCE_AWARD_TYPE_CODES.has(code)))
         subawardBucket = 'subgrants';
     }
-    const recipientName = f?.recipient_name || input.recipient_name;
+    const recipientName = f?.recipient_name?.trim() ? f.recipient_name : input.recipient_name;
     const scoped = resolveAwardScope({
       federal_accounts: f?.federal_accounts?.length ? f.federal_accounts : input.federal_accounts,
       recipient_types: f?.recipient_types?.length ? f.recipient_types : input.recipient_types,
@@ -842,8 +866,8 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
     });
     if ('reason' in scoped) throw ctx.fail(scoped.reason, scoped.message);
     const { scope } = scoped;
-    const mergedNaicsCodes =
-      f?.naics_codes && f.naics_codes.length > 0 ? f.naics_codes : input.naics_codes;
+    const nestedNaicsCodes = f?.naics_codes?.filter((code) => code.trim().length > 0);
+    const mergedNaicsCodes = nestedNaicsCodes?.length ? nestedNaicsCodes : input.naics_codes;
     const effective = normalizeEffectiveFilters({
       keywords: mergedKeywords,
       naics_codes: mergedNaicsCodes,
@@ -986,6 +1010,7 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
 
     const filters: Record<string, unknown> = {};
     if (keywords?.length) filters.keywords = keywords;
+    if (awardIds?.length) filters.award_ids = awardIds;
     filters.award_type_codes = awardTypeCodes;
     const names = {
       agency_name: f?.agency_name?.trim() || input.agency_name,
@@ -1001,8 +1026,7 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
       filters.naics_codes = { require: naicsCodes };
     }
     applyCodeFilters(filters, codes);
-    // Upstream takes the contract filters under the keys the tool declares.
-    Object.assign(filters, contractCodes);
+    applyContractFilters(filters, contractCodes);
     if (timePeriod) {
       filters.time_period = [{ start_date: timePeriod.start_date, end_date: timePeriod.end_date }];
     }
@@ -1010,6 +1034,7 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
 
     const filterEcho = {
       ...(keywords?.length ? { applied_keyword: keywords.join(', ') } : {}),
+      ...(awardIds?.length ? { applied_award_ids: awardIds.join(', ') } : {}),
       ...awardScopeEcho(scope),
       applied_award_type_codes: awardTypeCodes.join(', '),
       ...agencyFilterEcho(agencies.names),
@@ -1030,6 +1055,7 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
     const describeFilters = () =>
       [
         ...(keywords?.length ? [`keyword="${keywords.join(', ')}"`] : []),
+        ...(awardIds?.length ? [`award_ids=${awardIds.join(',')}`] : []),
         ...describeAwardScope(scope),
         ...describeAgencyFilters(agencies.names),
         ...describeCodeFilters(codes),
@@ -1075,7 +1101,13 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
       });
       if (total !== undefined) ctx.enrich.total(total);
       if (continuation.truncated) ctx.enrich.truncated({ shown: results.length, cap: limit });
-      const notices = [clampNotice, ...agencies.notices, continuation.guidance, dateNotice];
+      const notices = [
+        clampNotice,
+        ...agencies.notices,
+        subawardRecipientTypesNotice(true, scope.recipient_types),
+        continuation.guidance,
+        dateNotice,
+      ];
       if (results.length === 0) {
         notices.push(
           emptyPageNotice(page, limit, total, `No subawards match ${describeFilters()}.`),
@@ -1100,9 +1132,9 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
         limit,
         // page and cursor are mutually exclusive; omit page when paging by cursor.
         // Re-test both fields inline so exactOptionalPropertyTypes narrows away `undefined`.
-        ...(input.last_record_sort_value !== undefined && input.last_record_unique_id !== undefined
+        ...(lastRecordSortValue !== undefined && input.last_record_unique_id !== undefined
           ? {
-              last_record_sort_value: input.last_record_sort_value,
+              last_record_sort_value: lastRecordSortValue,
               last_record_unique_id: input.last_record_unique_id,
             }
           : { page: input.page }),
@@ -1274,7 +1306,8 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
           : `Page ${page} returned no awards for ${filterText}.${total !== undefined ? ` The API reports ${total.toLocaleString()} matching awards across all pages.` : ' The total match count is unavailable, so an empty page does not establish zero matches.'}`,
       );
       if (pagedTotal !== undefined && pagedTotal > 0) {
-        if (recipientName) notices.push(`Recipient filter: recipient_name="${recipientName}".`);
+        if (scope.recipient_name)
+          notices.push(`Recipient filter: recipient_name="${scope.recipient_name}".`);
         if (agencyParts.length) notices.push(`Agency filters: ${agencyParts.join(', ')}.`);
       }
     }

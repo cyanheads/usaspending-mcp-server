@@ -95,7 +95,7 @@ export const autocompleteFiltersTool = tool('usaspending_autocomplete_filters', 
       .string()
       .min(1)
       .describe(
-        'Free-text search string. For def_code, use an exact code or part of an appropriation title or public law. For other lookups, use a description, keyword, or partial code.',
+        'Free-text search string (must contain non-whitespace characters). For def_code, use an exact code or part of an appropriation title or public law. For other lookups, use a description, keyword, or partial code.',
       ),
     limit: LIMIT.schema.describe(
       'Maximum number of results to return. Default 10, at most 500 per call. Agency matches combine independently capped top-tier then sub-tier buckets, preserving their order without deduplicating names; offices are excluded. Location matches combine state, then county, then district rows, and upstream returns at most 100 of each kind. The recipient lookup unions three upstream match buckets (name, UEI, DUNS) and can return up to 3x this value, so its results are capped to this limit before returning — the cap keeps them in bucket order, so name matches fill the page first and identifier matches appear only in whatever room is left. To resolve a specific UEI or DUNS, pass the identifier itself as search_text. Every lookup returns at most limit rows.',
@@ -223,6 +223,13 @@ export const autocompleteFiltersTool = tool('usaspending_autocomplete_filters', 
 
   errors: [
     {
+      reason: 'invalid_search_text',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'search_text is blank or contains only whitespace.',
+      retryable: false,
+      recovery: 'Provide non-whitespace search_text to look up matching codes or names.',
+    },
+    {
       reason: 'no_match',
       code: JsonRpcErrorCode.NotFound,
       when: 'No codes or names matched the search text; for location, no US state, county, or congressional district did.',
@@ -251,6 +258,13 @@ export const autocompleteFiltersTool = tool('usaspending_autocomplete_filters', 
       type: input.type,
       search_text: input.search_text,
     });
+    if (input.search_text.trim().length === 0) {
+      throw ctx.fail(
+        'invalid_search_text',
+        'search_text must contain at least one non-whitespace character.',
+        { type: input.type },
+      );
+    }
     const limit = LIMIT.apply(ctx, 'limit', input.limit);
     const notices = limit.notice ? [limit.notice] : [];
     const svc = getUSASpendingService();
@@ -297,9 +311,8 @@ export const autocompleteFiltersTool = tool('usaspending_autocomplete_filters', 
       for (const entry of codes) {
         const codeMatch = entry.code.toLowerCase() === query;
         const textMatch =
-          query !== '' &&
-          (entry.title?.toLowerCase().includes(query) ||
-            entry.public_law?.toLowerCase().includes(query));
+          entry.title?.toLowerCase().includes(query) ||
+          entry.public_law?.toLowerCase().includes(query);
         if (!codeMatch && !textMatch) continue;
         const row = {
           code: entry.code,

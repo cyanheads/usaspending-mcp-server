@@ -6,6 +6,7 @@
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { describe, expect, it, vi } from 'vitest';
 import { spendingOverTimeTool } from '@/mcp-server/tools/definitions/spending-over-time.tool.js';
+import { contentText } from '../helpers/tool-result.js';
 
 const mockSpendingOverTime = vi.fn();
 
@@ -439,5 +440,146 @@ describe('spendingOverTimeTool', () => {
     expect(text).toContain('2023 Q1');
     expect(text).toContain('150,000,000');
     expect(text).not.toContain('FM');
+  });
+});
+
+describe('spendingOverTimeTool subawards echo, recipient_id guard, recipient_types notice, and award_type_codes normalization (#148, #145, #149)', () => {
+  const VALID_RECIPIENT_ID = '8a3a5525-3218-a488-db0e-4823241ceb90-C';
+
+  it('echoes applied_subawards=true/false/omitted on both surfaces and always sends boolean upstream', async () => {
+    mockSpendingOverTime.mockReset();
+    mockSpendingOverTime.mockResolvedValueOnce({
+      results: [{ time_period: { fiscal_year: '2025' }, aggregated_amount: 100 }],
+    });
+    const on = await runToolContract(spendingOverTimeTool, {
+      group: 'fiscal_year',
+      subawards: true,
+    });
+    expect(on.isError).toBeFalsy();
+    expect(mockSpendingOverTime.mock.lastCall?.[0]).toMatchObject({ subawards: true });
+    expect(on.structuredContent).toMatchObject({ applied_subawards: true });
+    expect(contentText(on)).toContain('**applied_subawards:** true');
+
+    mockSpendingOverTime.mockResolvedValueOnce({
+      results: [{ time_period: { fiscal_year: '2025' }, aggregated_amount: 100 }],
+    });
+    const off = await runToolContract(spendingOverTimeTool, {
+      group: 'fiscal_year',
+      subawards: false,
+    });
+    expect(off.isError).toBeFalsy();
+    expect(mockSpendingOverTime.mock.lastCall?.[0]).toMatchObject({ subawards: false });
+    expect(off.structuredContent).toMatchObject({ applied_subawards: false });
+    expect(contentText(off)).toContain('**applied_subawards:** false');
+
+    mockSpendingOverTime.mockResolvedValueOnce({
+      results: [{ time_period: { fiscal_year: '2025' }, aggregated_amount: 100 }],
+    });
+    const omitted = await runToolContract(spendingOverTimeTool, { group: 'fiscal_year' });
+    expect(omitted.isError).toBeFalsy();
+    expect(mockSpendingOverTime.mock.lastCall?.[0]).toMatchObject({ subawards: false });
+    expect(omitted.structuredContent).not.toHaveProperty('applied_subawards');
+    expect(contentText(omitted)).not.toContain('applied_subawards');
+  });
+
+  it('rejects subawards=true with active recipient_id before I/O and validates malformed IDs first', async () => {
+    mockSpendingOverTime.mockReset();
+    const unsupported = await runToolContract(spendingOverTimeTool, {
+      group: 'fiscal_year',
+      subawards: true,
+      filters: { recipient_id: VALID_RECIPIENT_ID },
+    });
+    expect(unsupported.isError).toBe(true);
+    expect(mockSpendingOverTime).not.toHaveBeenCalled();
+    expect(unsupported.structuredContent).toMatchObject({
+      error: {
+        code: -32007,
+        data: {
+          reason: 'subaward_recipient_id_unsupported',
+          recovery: { hint: expect.stringContaining('filters.recipient_name') },
+        },
+      },
+    });
+
+    const malformed = await runToolContract(spendingOverTimeTool, {
+      group: 'fiscal_year',
+      subawards: true,
+      filters: { recipient_id: 'invalid-id' },
+    });
+    expect(malformed.isError).toBe(true);
+    expect(mockSpendingOverTime).not.toHaveBeenCalled();
+    expect(malformed.structuredContent).toMatchObject({
+      error: { data: { reason: 'invalid_recipient_id' } },
+    });
+
+    mockSpendingOverTime.mockResolvedValueOnce({
+      results: [{ time_period: { fiscal_year: '2025' }, aggregated_amount: 100 }],
+    });
+    const blank = await runToolContract(spendingOverTimeTool, {
+      group: 'fiscal_year',
+      subawards: true,
+      filters: { recipient_id: '   ' },
+    });
+    expect(blank.isError).toBeFalsy();
+    expect(mockSpendingOverTime.mock.lastCall?.[0].filters).not.toHaveProperty('recipient_id');
+  });
+
+  it('emits prime-recipient notice when subawards=true is paired with recipient_types (#145)', async () => {
+    mockSpendingOverTime.mockReset();
+    mockSpendingOverTime.mockResolvedValueOnce({
+      results: [{ time_period: { fiscal_year: '2025' }, aggregated_amount: 22_125_000 }],
+    });
+    const paired = await runToolContract(spendingOverTimeTool, {
+      group: 'fiscal_year',
+      subawards: true,
+      filters: { recipient_name: 'Palantir', recipient_types: ['nonprofit'] },
+    });
+    expect(paired.isError).toBeFalsy();
+    expect(paired.structuredContent).toMatchObject({
+      applied_subawards: true,
+      applied_recipient_types: 'nonprofit',
+      notice: expect.stringContaining('prime recipient'),
+    });
+    expect(contentText(paired)).toContain('prime recipient');
+  });
+
+  it('normalizes award_type_codes before contract default fallback, echo, and notice (#149)', async () => {
+    mockSpendingOverTime.mockReset();
+    mockSpendingOverTime.mockResolvedValueOnce({
+      results: [{ time_period: { fiscal_year: '2025' }, aggregated_amount: 100 }],
+    });
+    const blankCodes = await runToolContract(spendingOverTimeTool, {
+      group: 'fiscal_year',
+      filters: { award_type_codes: ['   ', ''] },
+    });
+    expect(blankCodes.isError).toBeFalsy();
+    expect(mockSpendingOverTime.mock.lastCall?.[0].filters.award_type_codes).toEqual([
+      'A',
+      'B',
+      'C',
+      'D',
+    ]);
+    expect(blankCodes.structuredContent).toMatchObject({
+      applied_award_type_codes: 'A, B, C, D',
+      applied_award_type_default: 'contracts',
+    });
+
+    mockSpendingOverTime.mockResolvedValueOnce({
+      results: [{ time_period: { fiscal_year: '2025' }, aggregated_amount: 100 }],
+    });
+    const lowerCodes = await runToolContract(spendingOverTimeTool, {
+      group: 'fiscal_year',
+      filters: { award_type_codes: [' a ', 'idv_a', '  '] },
+    });
+    expect(lowerCodes.isError).toBeFalsy();
+    expect(mockSpendingOverTime.mock.lastCall?.[0].filters.award_type_codes).toEqual([
+      'A',
+      'IDV_A',
+    ]);
+    expect(lowerCodes.structuredContent).toMatchObject({
+      applied_award_type_codes: 'A, IDV_A',
+      notice: expect.stringContaining('award type codes A, IDV_A;'),
+    });
+    expect(lowerCodes.structuredContent).not.toHaveProperty('applied_award_type_default');
   });
 });

@@ -82,20 +82,46 @@ const RECIPIENT_TYPES = [
 const RECIPIENT_TYPE_SET: ReadonlySet<string> = new Set(RECIPIENT_TYPES);
 const FEDERAL_ACCOUNT_PATTERN = /^\d{3}-\d{4}$/;
 
-/** Validate codes after resolving flat versus nested precedence. */
+const SUBAWARD_RECIPIENT_TYPES_SCOPE =
+  "In subaward mode, recipient_types filters the prime recipient's business categories rather than the sub-awardee's; USAspending offers no sub-awardee business-category filter.";
+
+/** Disclose prime-recipient matching when subaward mode is paired with recipient_types. */
+export function subawardRecipientTypesNotice(
+  subawards: boolean,
+  recipientTypes: readonly string[] | undefined,
+): string | undefined {
+  return subawards && recipientTypes?.length ? SUBAWARD_RECIPIENT_TYPES_SCOPE : undefined;
+}
+
+const FEDERAL_ACCOUNTS_FIELD = z
+  .array(z.string())
+  .optional()
+  .describe(
+    'Filter by federal account codes (AGENCY-MAIN, e.g. 014-1125); several codes match any listed account. Use account_number from usaspending_search_federal_accounts or federal_account from usaspending_get_award_federal_accounts. Amounts retain the selected endpoint’s measure and can include funding from other accounts.',
+  );
+
+const RECIPIENT_TYPES_BASE =
+  'Filter by USAspending recipient business category codes. Several values match any listed category.';
+const RECIPIENT_TYPES_VALID_CODES = `Valid codes: ${RECIPIENT_TYPES.join(', ')}.`;
+
+/** Validate codes after resolving flat versus nested precedence (for subaward-capable tools). */
 export const AWARD_SCOPE_FILTER_FIELDS = {
-  federal_accounts: z
-    .array(z.string())
-    .optional()
-    .describe(
-      'Filter by federal account codes (AGENCY-MAIN, e.g. 014-1125); several codes match any listed account. Use account_number from usaspending_search_federal_accounts or federal_account from usaspending_get_award_federal_accounts. Amounts retain the selected endpoint’s measure and can include funding from other accounts.',
-    ),
+  federal_accounts: FEDERAL_ACCOUNTS_FIELD,
   recipient_types: z
     .array(z.string())
     .optional()
     .describe(
-      `Filter by USAspending recipient business category codes. Several values match any listed category. Valid codes: ${RECIPIENT_TYPES.join(', ')}.`,
+      `${RECIPIENT_TYPES_BASE} In subaward mode (subawards: true), filters the prime recipient's business categories (USAspending offers no sub-awardee business-category filter). ${RECIPIENT_TYPES_VALID_CODES}`,
     ),
+};
+
+/** Prime-only variant for tools without a `subawards` input (`usaspending_spending_by_category`). */
+export const PRIME_AWARD_SCOPE_FILTER_FIELDS = {
+  federal_accounts: FEDERAL_ACCOUNTS_FIELD,
+  recipient_types: z
+    .array(z.string())
+    .optional()
+    .describe(`${RECIPIENT_TYPES_BASE} ${RECIPIENT_TYPES_VALID_CODES}`),
 };
 
 /** Name filter shared by the three spending analytics tools. */
@@ -103,7 +129,7 @@ export const ANALYTICS_RECIPIENT_NAME_FIELD = z
   .string()
   .optional()
   .describe(
-    'Filter by recipient name, UEI, or DUNS text, like recipient_name on usaspending_search_awards. An empty string is unset. Combined with recipient_id in prime analytics, both must match.',
+    'Filter by recipient name, UEI, or DUNS text, like recipient_name on usaspending_search_awards. A blank string is unset. Combined with recipient_id in prime analytics, both must match.',
   );
 
 /** The applied values, mirrored onto both response surfaces by enrichment. */
@@ -131,7 +157,7 @@ interface AwardScope {
   recipient_types?: string[];
 }
 
-/** Validate the effective code lists at the call boundary; empty lists and names are unset. */
+/** Validate the effective code lists at the call boundary; empty lists and blank names are unset. */
 export function resolveAwardScope(
   input: AwardScopeInput,
 ):
@@ -150,11 +176,12 @@ export function resolveAwardScope(
       reason: 'invalid_recipient_type',
       message: `recipient_types contains ${JSON.stringify(invalidType)}, which is not a USAspending business category code.`,
     };
+  const effectiveRecipientName = recipient_name?.trim() ? recipient_name : undefined;
   return {
     scope: {
       ...(federal_accounts?.length ? { federal_accounts } : {}),
       ...(recipient_types?.length ? { recipient_types } : {}),
-      ...(recipient_name ? { recipient_name } : {}),
+      ...(effectiveRecipientName ? { recipient_name: effectiveRecipientName } : {}),
     },
   };
 }

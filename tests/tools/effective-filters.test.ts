@@ -119,7 +119,7 @@ beforeEach(() => {
     },
     {
       match: () => true,
-      respond: () => Response.json({ results: [], page_metadata: { page: 3, hasNext: false } }),
+      respond: () => Response.json({ results: [], page_metadata: { page: 1, hasNext: false } }),
     },
   );
   http.install();
@@ -141,7 +141,7 @@ const renderedText = (response: Awaited<ReturnType<typeof runToolContract>>) =>
     .join('\n');
 
 const analytics = [
-  { definition: spendingByCategoryTool, args: { category: 'naics', page: 3 } },
+  { definition: spendingByCategoryTool, args: { category: 'naics', page: 1 } },
   {
     definition: spendingByGeographyTool,
     args: { scope: 'place_of_performance', geo_layer: 'state' },
@@ -680,6 +680,64 @@ for (const { definition, args } of analytics) {
       expect(JSON.stringify(result.content)).toContain('Effective');
     }
     expect(http.calls).toHaveLength(0);
+  });
+  it(`${definition.name} drops blank keywords, naics_codes, recipient_id, and recipient_name without leaking or echoing (#147)`, async () => {
+    const result = await runToolContract(definition, {
+      ...args,
+      filters: {
+        keywords: ['   ', ''],
+        naics_codes: ['', '   '],
+        recipient_id: '   ',
+        recipient_name: '   ',
+      },
+    });
+    expect(result.isError).toBeFalsy();
+    const sent = RequestBody.parse(await http.calls[0]!.request.clone().json());
+    expect(sent.filters).not.toHaveProperty('keywords');
+    expect(sent.filters).not.toHaveProperty('naics_codes');
+    expect(sent.filters).not.toHaveProperty('recipient_id');
+    expect(sent.filters).not.toHaveProperty('recipient_search_text');
+    expect(result.structuredContent).not.toHaveProperty('applied_keywords');
+    expect(result.structuredContent).not.toHaveProperty('applied_naics_codes');
+    expect(result.structuredContent).not.toHaveProperty('applied_recipient_id');
+    expect(result.structuredContent).not.toHaveProperty('applied_recipient_name');
+    expect(renderedText(result)).not.toContain('applied_keywords');
+  });
+  it(`${definition.name} sends and echoes only nonblank keywords/NAICS and preserves nonblank keyword whitespace (#147)`, async () => {
+    const result = await runToolContract(definition, {
+      ...args,
+      filters: {
+        keywords: ['   ', 'ab '],
+        naics_codes: ['', '054'],
+      },
+    });
+    expect(result.isError).toBeFalsy();
+    const sent = RequestBody.parse(await http.calls[0]!.request.clone().json());
+    expect(sent.filters).toMatchObject({
+      keywords: ['ab '],
+      naics_codes: { require: ['54'] },
+    });
+    expect(result.structuredContent).toMatchObject({
+      applied_keywords: 'ab ',
+      applied_naics_codes: '54',
+    });
+    expect(renderedText(result)).toContain('ab ');
+  });
+  it(`${definition.name} documents whitespace-only ignored in invalid_keyword recovery (#147)`, async () => {
+    const result = await runToolContract(definition, {
+      ...args,
+      filters: { keywords: ['ab'] },
+    });
+    expect(result.isError).toBe(true);
+    expect(http.calls).toHaveLength(0);
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        data: {
+          reason: 'invalid_keyword',
+          recovery: { hint: expect.stringContaining('whitespace-only') },
+        },
+      },
+    });
   });
   it(`${definition.name} keeps a blank recipient unset on both surfaces`, async () => {
     const result = await runToolContract(definition, { ...args, filters: { recipient_id: '' } });

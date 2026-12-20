@@ -62,19 +62,17 @@ export const getRecipientTool = tool('usaspending_get_recipient', {
         'Recipient hexadecimal 8-4-4-4-12 hash with level suffix, e.g., b97d19b0-833c-8d8f-3a2c-157d04ea55ef-P — from usaspending_search_recipients or usaspending_get_award',
       ),
     fiscal_year: z
-      .preprocess(
-        (value) => {
-          // Preserve the framework's exact numeric-string repair when adding a string branch.
-          if (typeof value !== 'string') return value;
-          const trimmed = value.trim();
-          const year = Number(trimmed);
-          return Number.isFinite(year) && String(year) === trimmed ? year : value;
-        },
-        z.union([z.number().int().min(2001).max(2030), z.literal('all')]),
-      )
-      .optional()
+      .preprocess((value) => {
+        // Preserve the framework's exact numeric-string repair when adding a string branch.
+        if (typeof value !== 'string') return value;
+        const trimmed = value.trim();
+        if (trimmed === '') return;
+        if (trimmed.toLowerCase() === 'all') return 'all';
+        const year = Number(trimmed);
+        return Number.isFinite(year) && String(year) === trimmed ? year : value;
+      }, z.union([z.number().int().min(2001).max(2030), z.literal('all')]).optional())
       .describe(
-        'Fiscal year to scope the totals to (e.g., 2024, which runs October 2023 through September 2024). Use "all" for searchable history through the request date. Omit for the trailing 12 months.',
+        'Fiscal year to scope the totals to (e.g., 2024, which runs October 2023 through September 2024). Use "all" for searchable history through the request date. Omit or leave blank for the trailing 12 months.',
       ),
     children_limit: CHILDREN_LIMIT.schema.describe(
       'Child recipients to return for a parent (-P) profile, highest amount first. Default 50, at most 500 per call. Ignored for -C and -R profiles.',

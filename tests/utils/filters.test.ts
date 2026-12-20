@@ -6,7 +6,16 @@
 import { z } from '@cyanheads/mcp-ts-core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  ANALYTICS_RECIPIENT_NAME_FIELD,
+  AWARD_SCOPE_FILTER_FIELDS,
+  awardScopeEcho,
+  describeAwardScope,
+  resolveAwardScope,
+  subawardRecipientTypesNotice,
+} from '@/mcp-server/tools/definitions/award-scope-filters.js';
+import {
   analyticsTypeMismatch,
+  applyContractFilters,
   applyLocationFilters,
   buildFilters,
   CODE_FILTER_FIELDS,
@@ -17,6 +26,7 @@ import {
   LOCATION_FILTER_FIELDS,
   locationFilterEcho,
   NESTED_LOCATION_FILTER_FIELDS,
+  normalizeAwardTypeCodes,
   normalizeCodeFilters,
   normalizeContractFilters,
   normalizeEffectiveFilters,
@@ -61,6 +71,7 @@ describe('effective filter validation', () => {
         const value = shape(size);
         const run = () => {
           normalizeEffectiveFilters({ naics_codes: [value], recipient_id: value });
+          normalizeAwardTypeCodes([value]);
           CODE_FILTER_FIELDS.def_codes.safeParse([value]);
           normalizeCodeFilters({ def_codes: [value] });
           for (const field of Object.values(CONTRACT_FILTER_FIELDS)) field.safeParse([value]);
@@ -148,15 +159,30 @@ describe('buildFilters', () => {
     ]);
   });
   it('returns empty filters and no time period for null input', () => {
-    expect(buildFilters(null)).toEqual({ filters: {}, timePeriod: undefined, codes: {} });
+    expect(buildFilters(null)).toEqual({
+      filters: {},
+      timePeriod: undefined,
+      codes: {},
+      contracts: {},
+    });
   });
 
   it('returns empty filters and no time period for undefined input', () => {
-    expect(buildFilters(undefined)).toEqual({ filters: {}, timePeriod: undefined, codes: {} });
+    expect(buildFilters(undefined)).toEqual({
+      filters: {},
+      timePeriod: undefined,
+      codes: {},
+      contracts: {},
+    });
   });
 
   it('returns empty filters when all fields are absent', () => {
-    expect(buildFilters({})).toEqual({ filters: {}, timePeriod: undefined, codes: {} });
+    expect(buildFilters({})).toEqual({
+      filters: {},
+      timePeriod: undefined,
+      codes: {},
+      contracts: {},
+    });
   });
 
   it('maps keywords array to filters.keywords', () => {
@@ -662,5 +688,243 @@ describe('location filters (#109)', () => {
     ]);
     expect(locationFilterEcho({})).toEqual({});
     expect(describeLocationFilters({})).toEqual([]);
+  });
+});
+
+describe('blank effective filter normalization (#147)', () => {
+  it('drops blank and whitespace-only keywords while preserving significant whitespace on nonblank terms', () => {
+    expect(normalizeEffectiveFilters({ keywords: [''] })).toEqual({});
+    expect(normalizeEffectiveFilters({ keywords: ['   ', '\t\n'] })).toEqual({});
+    expect(normalizeEffectiveFilters({ keywords: ['', '   ', 'bridge'] })).toEqual({
+      keywords: ['bridge'],
+    });
+    // Nonblank keywords are not trimmed, so 3-char "ab " still passes while "ab" fails.
+    expect(normalizeEffectiveFilters({ keywords: ['ab '] })).toEqual({ keywords: ['ab '] });
+    expect(normalizeEffectiveFilters({ keywords: ['   ', 'ab '] })).toEqual({
+      keywords: ['ab '],
+    });
+    expect(normalizeEffectiveFilters({ keywords: ['   ', 'ab'] })).toEqual({
+      reason: 'invalid_keyword',
+      message: expect.stringMatching(/whitespace-only.*ignored/i),
+    });
+  });
+
+  it('drops blank and whitespace-only naics_codes entries before normalization', () => {
+    expect(normalizeEffectiveFilters({ naics_codes: [''] })).toEqual({});
+    expect(normalizeEffectiveFilters({ naics_codes: ['   ', '\t'] })).toEqual({});
+    expect(normalizeEffectiveFilters({ naics_codes: ['', '   ', '541512'] })).toEqual({
+      naics_codes: ['541512'],
+    });
+    expect(normalizeEffectiveFilters({ naics_codes: ['', '054'] })).toEqual({
+      naics_codes: ['54'],
+    });
+    expect(normalizeEffectiveFilters({ naics_codes: ['', 'abc'] })).toMatchObject({
+      reason: 'invalid_naics_code',
+    });
+  });
+
+  it('treats whitespace-only recipient_id as unset and trims padded valid IDs', () => {
+    expect(normalizeEffectiveFilters({ recipient_id: '   ' })).toEqual({});
+    expect(normalizeEffectiveFilters({ recipient_id: '\t\n' })).toEqual({});
+    expect(
+      normalizeEffectiveFilters({
+        recipient_id: '  ABCDEF12-1234-0000-0000-ABCDEF123456-p  ',
+      }),
+    ).toEqual({ recipient_id: 'abcdef12-1234-0000-0000-abcdef123456-P' });
+    expect(normalizeEffectiveFilters({ recipient_id: '  not-a-hash  ' })).toMatchObject({
+      reason: 'invalid_recipient_id',
+    });
+  });
+});
+
+describe('award_type_codes normalization in buildFilters and analyticsTypeMismatch (#149)', () => {
+  it('normalizeAwardTypeCodes trims, uppercases, drops blanks, and returns undefined when empty', () => {
+    expect(normalizeAwardTypeCodes(undefined)).toBeUndefined();
+    expect(normalizeAwardTypeCodes([])).toBeUndefined();
+    expect(normalizeAwardTypeCodes(['', '   ', '\t\n'])).toBeUndefined();
+    expect(normalizeAwardTypeCodes(['a', ' b ', '', 'idv_a', 'f003', '   '])).toEqual([
+      'A',
+      'B',
+      'IDV_A',
+      'F003',
+    ]);
+    expect(normalizeAwardTypeCodes(['-1', '02', 'zz'])).toEqual(['-1', '02', 'ZZ']);
+  });
+
+  it('trims, uppercases, and drops blank award_type_codes in buildFilters', () => {
+    expect(buildFilters({ award_type_codes: ['a', ' b ', '', 'idv_a', '   '] }).filters).toEqual({
+      award_type_codes: ['A', 'B', 'IDV_A'],
+    });
+    expect(buildFilters({ award_type_codes: ['', '   '] }).filters).toEqual({});
+    expect(buildFilters({ award_type_codes: ['zz', '-1'] }).filters).toEqual({
+      award_type_codes: ['ZZ', '-1'],
+    });
+  });
+
+  it('normalizes lowercase and padded award_type_codes inside analyticsTypeMismatch', () => {
+    expect(
+      analyticsTypeMismatch(
+        { assistance_listings: ['15.507'] },
+        ['a', ' idv_a ', ''],
+        'filters.award_type_codes',
+      ),
+    ).toEqual({
+      filter: 'assistance_listings',
+      message:
+        'assistance_listings match only assistance awards, but filters.award_type_codes [A, IDV_A] holds only contract and IDV codes, which carry no listings.',
+    });
+    expect(
+      analyticsTypeMismatch({ psc_codes: ['Y1NE'] }, ['02', ' f001 '], 'filters.award_type_codes'),
+    ).toEqual({
+      filter: 'psc_codes',
+      message:
+        'psc_codes match only contracts and IDVs, but filters.award_type_codes [02, F001] holds only assistance codes, which carry no PSC.',
+    });
+    expect(
+      analyticsTypeMismatch({ psc_codes: ['Y1NE'] }, ['', '   '], 'filters.award_type_codes'),
+    ).toBeUndefined();
+  });
+});
+
+describe('contract filters in buildFilters and analyticsTypeMismatch (#150)', () => {
+  it('applyContractFilters writes active keys and omits empty ones', () => {
+    const filters: Record<string, unknown> = { keywords: ['cloud'] };
+    applyContractFilters(filters, {});
+    expect(filters).toEqual({ keywords: ['cloud'] });
+    applyContractFilters(filters, {
+      extent_competed_type_codes: ['C'],
+      set_aside_type_codes: ['SBA'],
+    });
+    expect(filters).toEqual({
+      keywords: ['cloud'],
+      extent_competed_type_codes: ['C'],
+      set_aside_type_codes: ['SBA'],
+    });
+  });
+
+  it('normalizes and writes contract filters in buildFilters, dropping empty lists', () => {
+    const built = buildFilters({
+      extent_competed_type_codes: ['c', 'ndo'],
+      set_aside_type_codes: ['sba'],
+      contract_pricing_type_codes: ['u', 'r', 'v'],
+    });
+    expect(built.filters).toEqual({
+      extent_competed_type_codes: ['C', 'NDO'],
+      set_aside_type_codes: ['SBA'],
+      contract_pricing_type_codes: ['U', 'R', 'V'],
+    });
+    expect(built.contracts).toEqual({
+      extent_competed_type_codes: ['C', 'NDO'],
+      set_aside_type_codes: ['SBA'],
+      contract_pricing_type_codes: ['U', 'R', 'V'],
+    });
+
+    const empty = buildFilters({
+      extent_competed_type_codes: [],
+      set_aside_type_codes: [],
+      contract_pricing_type_codes: [],
+    });
+    expect(empty.filters).toEqual({});
+    expect(empty.contracts).toEqual({});
+  });
+
+  it('rejects contract filters on assistance-only award types, keeping psc_codes precedence', () => {
+    expect(
+      analyticsTypeMismatch({}, ['02', '03', 'f001'], 'filters.award_type_codes', {
+        extent_competed_type_codes: ['C'],
+        contract_pricing_type_codes: ['J'],
+      }),
+    ).toEqual({
+      filter: 'contract_filters',
+      message:
+        'extent_competed_type_codes, contract_pricing_type_codes match only contracts and IDVs, but filters.award_type_codes [02, 03, F001] holds only assistance codes, which carry no competition, set-aside, or pricing codes.',
+    });
+
+    // psc_codes takes precedence over contract_filters when both apply.
+    expect(
+      analyticsTypeMismatch({ psc_codes: ['Y1NE'] }, ['02', '03'], 'filters.award_type_codes', {
+        extent_competed_type_codes: ['C'],
+      }),
+    ).toMatchObject({ filter: 'psc_codes' });
+
+    // Mixed, omitted, procurement-only, unknown-mixed, and empty contract filters all proceed.
+    expect(
+      analyticsTypeMismatch({}, ['A', '02'], 'filters.award_type_codes', {
+        extent_competed_type_codes: ['C'],
+      }),
+    ).toBeUndefined();
+    expect(
+      analyticsTypeMismatch({}, undefined, 'filters.award_type_codes', {
+        extent_competed_type_codes: ['C'],
+      }),
+    ).toBeUndefined();
+    expect(
+      analyticsTypeMismatch({}, ['A', 'IDV_A'], 'filters.award_type_codes', {
+        set_aside_type_codes: ['SBA'],
+      }),
+    ).toBeUndefined();
+    expect(
+      analyticsTypeMismatch({}, ['02', 'ZZ'], 'filters.award_type_codes', {
+        extent_competed_type_codes: ['C'],
+      }),
+    ).toBeUndefined();
+    expect(analyticsTypeMismatch({}, ['02', '03'], 'filters.award_type_codes', {})).toBeUndefined();
+    expect(
+      analyticsTypeMismatch({}, ['02', '03'], 'filters.award_type_codes', {
+        extent_competed_type_codes: [],
+      }),
+    ).toBeUndefined();
+  });
+});
+
+describe('award-scope-filters (#145, #147)', () => {
+  it('preserves nonblank recipient_name untrimmed and validates federal_accounts and recipient_types', () => {
+    expect(
+      resolveAwardScope({
+        federal_accounts: ['014-1125'],
+        recipient_types: ['nonprofit'],
+        recipient_name: ' Palantir ',
+      }),
+    ).toEqual({
+      scope: {
+        federal_accounts: ['014-1125'],
+        recipient_types: ['nonprofit'],
+        recipient_name: ' Palantir ',
+      },
+    });
+    expect(resolveAwardScope({ federal_accounts: ['bad'] })).toMatchObject({
+      reason: 'invalid_federal_account',
+    });
+    expect(resolveAwardScope({ recipient_types: ['not_a_type'] })).toMatchObject({
+      reason: 'invalid_recipient_type',
+    });
+  });
+
+  it('treats blank and whitespace-only recipient_name as unset with no echo or empty notice (#147)', () => {
+    for (const blank of ['', '   ', '\t\n']) {
+      const resolved = resolveAwardScope({ recipient_name: blank });
+      expect(resolved).toEqual({ scope: {} });
+      if ('scope' in resolved) {
+        expect(awardScopeEcho(resolved.scope)).toEqual({});
+        expect(describeAwardScope(resolved.scope)).toEqual([]);
+      }
+    }
+    expect(ANALYTICS_RECIPIENT_NAME_FIELD.description).toMatch(/blank/i);
+  });
+
+  it('discloses subaward prime-recipient matching on recipient_types and via subawardRecipientTypesNotice (#145)', () => {
+    const desc = AWARD_SCOPE_FILTER_FIELDS.recipient_types.description ?? '';
+    expect(desc).toMatch(/subawards: true/i);
+    expect(desc).toMatch(/prime recipient/i);
+    expect(desc).toMatch(/sub-awardee/i);
+
+    const notice = subawardRecipientTypesNotice(true, ['nonprofit']);
+    expect(notice).toBeDefined();
+    expect(notice).toMatch(/prime recipient/i);
+    expect(notice).toMatch(/sub-awardee/i);
+    expect(subawardRecipientTypesNotice(false, ['nonprofit'])).toBeUndefined();
+    expect(subawardRecipientTypesNotice(true, [])).toBeUndefined();
+    expect(subawardRecipientTypesNotice(true, undefined)).toBeUndefined();
+    expect(subawardRecipientTypesNotice(false, undefined)).toBeUndefined();
   });
 });

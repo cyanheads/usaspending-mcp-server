@@ -46,6 +46,9 @@ const BLANK_ANALYTICS_FILTERS = {
   assistance_listings: [],
   psc_codes: [],
   def_codes: [],
+  extent_competed_type_codes: [],
+  set_aside_type_codes: [],
+  contract_pricing_type_codes: [],
   place_of_performance_location: { country: '', state: '', county: '', city: '' },
   recipient_location: { country: '', state: '', county: '', city: '' },
   time_period_start: '',
@@ -165,6 +168,7 @@ describe('Nested objects made only of declared keys keep working', () => {
     const result = await searchRun({
       filters: {
         keywords: [],
+        award_ids: [],
         award_type_codes: [],
         agency_name: '',
         recipient_name: '',
@@ -334,6 +338,13 @@ const UNDECLARED = [
       accepted: 'keywords',
     },
     {
+      label: `${tool.name} filters.award_ids`,
+      run: () => tool.run({ filters: { award_ids: ['NNK14MA74C'] } }),
+      path: 'filters.award_ids',
+      object: 'filters',
+      accepted: 'keywords',
+    },
+    {
       label: `${tool.name} filters.recipient`,
       run: () => tool.run({ filters: { recipient: 'Boeing' } }),
       path: 'filters.recipient',
@@ -346,14 +357,6 @@ const UNDECLARED = [
       path: 'filters.recipient_location.zip',
       object: 'filters.recipient_location',
       accepted: 'county',
-    },
-    {
-      // Award search's contract filters are its own (#119).
-      label: `${tool.name} filters.extent_competed_type_codes`,
-      run: () => tool.run({ filters: { extent_competed_type_codes: ['C'] } }),
-      path: 'filters.extent_competed_type_codes',
-      object: 'filters',
-      accepted: 'psc_codes',
     },
   ]),
   {

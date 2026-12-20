@@ -1,6 +1,6 @@
 # usaspending-mcp-server - Directory Structure
 
-Generated on: 2026-12-10 09:39:04
+Generated on: 2026-12-20 19:03:49
 
 ```text
 usaspending-mcp-server/
@@ -203,7 +203,8 @@ usaspending-mcp-server/
 │   │       └── transactions-loan.json
 │   ├── helpers/
 │   │   ├── clamp-mode.ts
-│   │   └── markdown-text.ts
+│   │   ├── markdown-text.ts
+│   │   └── tool-result.ts
 │   ├── scripts/
 │   │   ├── build-changelog.test.ts
 │   │   └── clean-mcpb.test.ts
@@ -275,6 +276,7 @@ usaspending-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 

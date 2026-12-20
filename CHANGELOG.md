@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.7.6](changelog/0.7.x/0.7.6.md) — 2026-12-20
+
+Add exact award ID lookup and spending-analytics contract filters, tighten subaward and blank-input handling, and fix exhausted-page notices.
+
 ## [0.7.5](changelog/0.7.x/0.7.5.md) — 2026-12-10
 
 Search subawards across prime awards, filter spending by district, account, or recipient, and see order totals on IDVs.

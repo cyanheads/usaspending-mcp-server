@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.7.7](changelog/0.7.x/0.7.7.md) — 2026-12-30
+
+Add tool input aliases, award-type group and comma-list expansion with disaster spending echo, a pre-I/O prime mixed-group guard, and mcp-ts-core 0.13.29 on Bun 1.5.0.
+
 ## [0.7.6](changelog/0.7.x/0.7.6.md) — 2026-12-20
 
 Add exact award ID lookup and spending-analytics contract filters, tighten subaward and blank-input handling, and fix exhausted-page notices.

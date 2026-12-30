@@ -46,14 +46,17 @@ import {
   ASSISTANCE_AWARD_TYPE_CODES,
   AWARD_TYPE_CODES,
   AWARD_TYPE_GROUP_LIST,
+  AWARD_TYPE_GROUP_NAMES_LIST,
   applyCodeFilters,
   applyContractFilters,
   applyLocationFilters,
+  awardTypeCodesField,
   CODE_FILTER_FIELDS,
   CONTRACT_FILTER_ENRICHMENT,
   CONTRACT_FILTER_FIELDS,
   codeFilterEcho,
   contractFilterEcho,
+  defaultAwardTypeCodesField,
   describeCodeFilters,
   describeContractFilters,
   describeLocationFilters,
@@ -178,18 +181,31 @@ type AwardTypeGroupName = keyof typeof AWARD_TYPE_GROUPS;
 /** The group names in {@link AWARD_TYPE_GROUPS} order, which output and notices follow. */
 const AWARD_TYPE_GROUP_NAMES = Object.keys(AWARD_TYPE_GROUPS) as AwardTypeGroupName[];
 
+type AwardTypeGroupPartition =
+  | { kind: 'single'; group: AwardTypeGroupName }
+  | { kind: 'mixed'; byGroup: Map<AwardTypeGroupName, string[]> }
+  | { kind: 'unknown' };
+
 /**
- * The group every code belongs to, or `undefined` when the codes span groups or
- * include one outside them — upstream's own 422 then decides, unguessed.
+ * Partitions normalized `award_type_codes` by prime award-type group:
+ * - `'single'`: every code belongs to one known group
+ * - `'mixed'`: every code is known, spanning two or more groups (refused pre-I/O in prime mode)
+ * - `'unknown'`: at least one code is unrecognized (left for upstream unguessed, no counts sent)
  */
-function resolveAwardTypeGroup(codes: readonly string[]): AwardTypeGroupName | undefined {
-  const groups = new Set(
-    codes.map((code) =>
-      AWARD_TYPE_GROUP_NAMES.find((name) => AWARD_TYPE_GROUPS[name].codes.includes(code)),
-    ),
-  );
-  const [only] = groups;
-  return groups.size === 1 ? only : undefined;
+function partitionAwardTypeCodes(codes: readonly string[]): AwardTypeGroupPartition {
+  const byGroup = new Map<AwardTypeGroupName, string[]>();
+  for (const code of codes) {
+    const name = AWARD_TYPE_GROUP_NAMES.find((group) =>
+      AWARD_TYPE_GROUPS[group].codes.includes(code),
+    );
+    if (!name) return { kind: 'unknown' };
+    const list = byGroup.get(name);
+    if (list) list.push(code);
+    else byGroup.set(name, [code]);
+  }
+  if (byGroup.size > 1) return { kind: 'mixed', byGroup };
+  const [only] = byGroup.keys();
+  return only ? { kind: 'single', group: only } : { kind: 'unknown' };
 }
 
 /** The flat `time_period` object's field paths, as messages name them. */
@@ -295,10 +311,62 @@ function normalizeAwardIds(ids: readonly string[] | undefined): string[] | undef
   return normalized.length ? normalized : undefined;
 }
 
+const MULTI_KEYWORD_ERROR =
+  'Top-level keyword accepts a single term; pass multiple keywords in filters.keywords.';
+
+/** All-string array from a native array or trimmed JSON-encoded string array, else undefined. */
+function parseStringArray(value: unknown): string[] | undefined {
+  if (Array.isArray(value)) {
+    return value.every((item): item is string => typeof item === 'string') ? value : undefined;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+      try {
+        const parsed: unknown = JSON.parse(trimmed);
+        if (
+          Array.isArray(parsed) &&
+          parsed.every((item): item is string => typeof item === 'string')
+        ) {
+          return parsed;
+        }
+      } catch {
+        // Not valid JSON — preserve the literal string for free-text search.
+      }
+    }
+  }
+  return undefined;
+}
+
+/** Nonblank strings from an all-string array (or JSON-encoded string array), else undefined. */
+function nonblankStrings(value: unknown): string[] | undefined {
+  const strings = parseStringArray(value);
+  return strings?.filter((item) => item.trim().length > 0);
+}
+
+/**
+ * Unwraps single-term string arrays (and JSON-encoded string arrays) on top-level
+ * `keyword` (including calls via the `keywords` alias) without trimming nonblank entries
+ * (#147): empty or all-blank arrays become `undefined`, one nonblank entry unwraps
+ * verbatim, and multi-entry arrays pass through as a string array to fail `z.string({ error })`.
+ */
+function preprocessKeyword(value: unknown): unknown {
+  const nonblank = nonblankStrings(value);
+  if (!nonblank) return value;
+  if (nonblank.length === 0) return undefined;
+  if (nonblank.length === 1) return nonblank[0];
+  return nonblank;
+}
+
 export const searchAwardsTool = tool('usaspending_search_awards', {
   title: 'Search Federal Awards',
   description: `Search federal awards by keyword, award ID, recipient, agency, award type, federal account, recipient business type, NAICS code, assistance listing (CFDA) number, PSC, DEF code, extent competed, set-aside, contract pricing, location, or date range. Location filters by place of performance (location_filter, or filters.place_of_performance_location, which overrides it) or by where the recipient is based (filters.recipient_location). The contract filters extent_competed_type_codes, set_aside_type_codes, and contract_pricing_type_codes take the FPDS codes usaspending_get_award returns: 1–8 letters or digits, sent uppercased; an empty list is unset, several values match any of them, and an unknown code matches nothing. Only contracts and IDVs carry these codes, so a call whose award types include an assistance code is rejected as contract_filters_type_mismatch. Prime search returns ranked award summaries including recipient names, amounts, awarding agencies, and generated award IDs for use with usaspending_get_award; loan rows carry loan value, subsidy cost, and issue date in place of award amount and dates. Rows carry the recipient_id that opens usaspending_get_recipient, and the recipient UEI, when upstream has them; page_metadata.total counts every match for the call's filters and award_type_codes. Set subawards to true to search across primes by subaward recipient. Pass prime_award_generated_internal_id to usaspending_get_award or usaspending_get_award_subawards. Use page numbers for subawards and narrow the filters beyond the page-number window. Prime page numbers reach results up to a ${MAX_PAGE_OFFSET.toLocaleString()}-result offset (page × limit); past it, continue with last_record_sort_value and last_record_unique_id from page_metadata, which the upstream returns only while page × limit is under ${CURSOR_WINDOW_OFFSET.toLocaleString()}, so capture the pair before then. With both cursor fields supplied, page is ignored. Award types: A/B/C/D = contracts, IDV_A–IDV_E = IDVs, 02/03/04/05/F001/F002 = grants, 06/10/F006/F007 = direct payments, 07/08/F003/F004 = loans, 09/11/-1/F005/F008/F009/F010 = other assistance. Dates must be ISO 8601 (YYYY-MM-DD). Earliest data: 2007-10-01 via search API. DoD contracts have a 90-day publication lag.`,
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: true },
+  inputAliases: {
+    award_type: 'award_type_codes',
+    keywords: 'keyword',
+    recipient: 'recipient_name',
+  },
 
   input: z.object({
     subawards: z
@@ -308,19 +376,24 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
         'Search across prime awards for subawards when true. Defaults to false (prime awards). In subaward mode, recipient_name matches the sub-awardee, recipient_types filters the prime recipient (USAspending offers no sub-awardee business-category filter), and only page-number pagination is supported.',
       ),
     keyword: z
-      .string()
-      .optional()
+      .preprocess(
+        preprocessKeyword,
+        z
+          .string({
+            error: (issue) => {
+              const nonblank = nonblankStrings(issue.input);
+              return nonblank && nonblank.length > 1 ? MULTI_KEYWORD_ERROR : undefined;
+            },
+          })
+          .optional(),
+      )
       .describe(
         'Full-text search across award descriptions, recipient names, and place names; effective keywords need at least three characters without trimming; blank (empty or whitespace-only) is unset.',
       ),
     ...AWARD_IDS_FIELD,
-    award_type_codes: z
-      .array(z.string())
-      .min(1)
-      .default(['A', 'B', 'C', 'D'])
-      .describe(
-        `Filter by award type codes. Defaults to contracts. Prime search accepts one group: ${AWARD_TYPE_GROUP_LIST}. Subaward search accepts any mix within procurement (contracts and IDVs) or within assistance (grants, direct payments, loans and other assistance).`,
-      ),
+    award_type_codes: defaultAwardTypeCodesField(
+      `Filter by award type codes or group names (${AWARD_TYPE_GROUP_NAMES_LIST}; array or comma-separated string). Defaults to contracts. Prime search accepts one group: ${AWARD_TYPE_GROUP_LIST}. Subaward search accepts any mix within procurement (contracts and IDVs) or within assistance (grants, direct payments, loans and other assistance).`,
+    ),
     ...AGENCY_FILTER_FIELDS,
     recipient_name: z
       .string()
@@ -381,10 +454,7 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
           .optional()
           .describe('Same as the top-level keyword, as a list of terms.'),
         ...nestedTwins(AWARD_IDS_FIELD),
-        award_type_codes: z
-          .array(z.string())
-          .optional()
-          .describe('Same as the top-level award_type_codes.'),
+        award_type_codes: awardTypeCodesField('Same as the top-level award_type_codes.'),
         ...nestedTwins(AGENCY_FILTER_FIELDS),
         recipient_name: z.string().optional().describe('Same as the top-level recipient_name.'),
         naics_codes: z.array(z.string()).optional().describe('Same as the top-level naics_codes.'),
@@ -723,6 +793,14 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
       recovery: 'Swap the two dates so the start date is on or before the end date, then retry.',
     },
     {
+      reason: 'mixed_award_type_groups',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'Prime award search received known award_type_codes spanning more than one award-type group.',
+      retryable: false,
+      recovery:
+        'Prime award search takes one group per call. Search each group separately using one group name or its codes.',
+    },
+    {
       reason: 'unsupported_sort',
       code: JsonRpcErrorCode.ValidationError,
       when: 'The sort value is not one the award type group supports.',
@@ -966,9 +1044,59 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
       );
     }
 
+    const partition = partitionAwardTypeCodes(awardTypeCodes);
+    if (!input.subawards && partition.kind === 'mixed') {
+      const groups = AWARD_TYPE_GROUP_NAMES.flatMap((name) => {
+        const groupCodes = partition.byGroup.get(name);
+        return groupCodes ? [{ name, codes: groupCodes }] : [];
+      });
+      const split = groups.map((g) => `${g.name} (${g.codes.join(', ')})`).join('; ');
+      const hasLocation = (loc: z.infer<typeof LocationFilterSchema>) =>
+        Boolean(loc && Object.values(loc).some((value) => Boolean(value?.trim())));
+      const hasOtherFilters = Boolean(
+        keywords?.length ||
+          awardIds?.length ||
+          scope.federal_accounts ||
+          scope.recipient_types ||
+          scope.recipient_name ||
+          naicsCodes?.length ||
+          codes.assistance_listings ||
+          codes.psc_codes ||
+          codes.def_codes ||
+          contractKeys.length > 0 ||
+          timePeriod ||
+          f?.agency_name?.trim() ||
+          input.agency_name?.trim() ||
+          f?.funding_agency_name?.trim() ||
+          input.funding_agency_name?.trim() ||
+          hasLocation(f?.place_of_performance_location) ||
+          hasLocation(f?.recipient_location) ||
+          hasLocation(input.location_filter),
+      );
+      const hintParts = [
+        `Prime award search takes one group per call. Search each separately: ${split}.`,
+      ];
+      if (hasOtherFilters) {
+        hintParts.push(
+          'A search of one group also reports matches_by_group, the match count in every group, when that count loads in time.',
+        );
+      }
+      if (!awardIds?.length) {
+        hintParts.push(
+          'usaspending_spending_over_time accepts mixed groups and gives obligation totals across them, not award rows.',
+        );
+      }
+      throw ctx.fail(
+        'mixed_award_type_groups',
+        `award_type_codes [${awardTypeCodes.join(', ')}] span multiple prime award-type groups (${groups.map((g) => g.name).join(', ')}), and prime search accepts one group per call.`,
+        { recovery: { hint: hintParts.join(' ') } },
+      );
+    }
+
     // Upstream checks the sort against the group's field mapping and answers 400
-    // outside it. Codes spanning groups skip the check: upstream's 422 decides.
-    const groupName = resolveAwardTypeGroup(awardTypeCodes);
+    // outside it. Lists containing an unrecognized code skip the group sort check
+    // and default to Award Amount so upstream's own 400/422 decides.
+    const groupName = partition.kind === 'single' ? partition.group : undefined;
     const group: AwardTypeGroup | undefined = groupName ? AWARD_TYPE_GROUPS[groupName] : undefined;
     const isLoan = groupName === 'loans';
     const sort =
@@ -1143,8 +1271,9 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
     );
     /**
      * Two counts run beside the search as best-effort side reads, one attempt each
-     * under the shared deadline, and only when the codes resolve to one group: codes
-     * spanning groups fail the search with upstream's 422. The total count gets the
+     * under the shared deadline, and only when every code resolves to one known
+     * group: lists containing an unrecognized code skip both counts so upstream
+     * decides alone. The total count gets the
      * very `filters` object the search sends, so every filter reaches both. The group
      * count gets those filters without award_type_codes, so upstream reports every
      * group's matches. It is a separate request, not the source of `total`, because a

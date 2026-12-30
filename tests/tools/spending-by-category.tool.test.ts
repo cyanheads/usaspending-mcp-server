@@ -3,9 +3,11 @@
  * @module tests/tools/spending-by-category.tool.test
  */
 
+import { tool, z } from '@cyanheads/mcp-ts-core';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { spendingByCategoryTool } from '@/mcp-server/tools/definitions/spending-by-category.tool.js';
+import { advertisedInputSchema } from '../helpers/advertised-schema.js';
 import { advertisedProperty, loadWithClampLimits } from '../helpers/clamp-mode.js';
 import { markdownText } from '../helpers/markdown-text.js';
 
@@ -30,6 +32,19 @@ const FY2025_CONTRACTS = {
   time_period_end: '2025-09-30',
 };
 
+const CANONICAL_CATEGORIES = [
+  'naics',
+  'psc',
+  'awarding_agency',
+  'awarding_subagency',
+  'funding_agency',
+  'funding_subagency',
+  'cfda',
+  'recipient_duns',
+  'federal_account',
+  'defc',
+] as const;
+
 describe('spendingByCategoryTool category enum (#80)', () => {
   it('wires both agency tiers and echoes the matched name even for an empty result', async () => {
     mockSpendingByCategory.mockResolvedValueOnce({ results: [], page_metadata: {} });
@@ -49,7 +64,9 @@ describe('spendingByCategoryTool category enum (#80)', () => {
     expect(textOf(response)).toContain('U.S. Geological Survey');
   });
   it('offers the categories this tool aggregates by — not every one upstream serves', () => {
-    expect(spendingByCategoryTool.input.shape.category.options).toEqual([
+    expect(
+      (advertisedProperty(spendingByCategoryTool.input, 'category') as { enum?: string[] }).enum,
+    ).toEqual([
       'naics',
       'psc',
       'awarding_agency',
@@ -79,6 +96,238 @@ describe('spendingByCategoryTool category enum (#80)', () => {
     expect(textOf(result)).toContain('category: Invalid option');
     expect(mockSpendingByCategory).not.toHaveBeenCalled();
     mockSpendingByCategory.mockReset();
+  });
+
+  it('characterizes existing case/padding normalization, rejections, and tools/list schema', async () => {
+    for (const canonical of CANONICAL_CATEGORIES) {
+      for (const variant of [
+        canonical.toUpperCase(),
+        ` ${canonical} `,
+        `  ${canonical.toUpperCase()}  `,
+      ]) {
+        mockSpendingByCategory.mockResolvedValueOnce({
+          results: [],
+          page_metadata: { page: 1, hasNext: false },
+        });
+        const ok = await runToolContract(spendingByCategoryTool, { category: variant } as never);
+        expect(ok.isError, variant).toBeFalsy();
+        expect(mockSpendingByCategory.mock.lastCall?.[0], variant).toBe(canonical);
+        expect(ok.structuredContent, variant).toMatchObject({ category: canonical });
+      }
+    }
+
+    mockSpendingByCategory.mockResolvedValueOnce({
+      results: [],
+      page_metadata: { page: 1, hasNext: false },
+    });
+    const foldedKey = await runToolContract(spendingByCategoryTool, { Category: 'naics' } as never);
+    expect(foldedKey.isError).toBeFalsy();
+    expect(mockSpendingByCategory.mock.lastCall?.[0]).toBe('naics');
+
+    mockSpendingByCategory.mockClear();
+
+    for (const [label, args] of [
+      ['unknown string', { category: 'foo' }],
+      ['empty string', { category: '' }],
+      ['whitespace string', { category: '   ' }],
+      ['null', { category: null }],
+      ['number', { category: 123 }],
+      ['object', { category: {} }],
+    ] as const) {
+      const bad = await runToolContract(spendingByCategoryTool, args as never);
+      expect(bad.isError, label).toBe(true);
+      expect(bad.structuredContent, label).toMatchObject({
+        error: { code: -32602, data: { reason: 'invalid_arguments' } },
+      });
+      expect(textOf(bad), label).toContain('category: Invalid option');
+    }
+
+    const missing = await runToolContract(spendingByCategoryTool, {} as never);
+    expect(missing.isError).toBe(true);
+    expect(missing.structuredContent).toMatchObject({
+      error: {
+        code: -32602,
+        data: { reason: 'invalid_arguments', recovery: { hint: 'Provide category.' } },
+      },
+    });
+    expect(textOf(missing)).toContain('category: Missing required field.');
+    expect(mockSpendingByCategory).not.toHaveBeenCalled();
+
+    const schema = await advertisedInputSchema(spendingByCategoryTool);
+    const props = schema.properties as Record<string, Record<string, unknown>>;
+    expect(Object.keys(props)).toEqual(['category', 'filters', 'limit', 'page']);
+    expect(props.category).toMatchObject({ type: 'string', enum: [...CANONICAL_CATEGORIES] });
+    expect(schema.required).toEqual(['category']);
+    expect(schema.additionalProperties).toBe(false);
+  });
+});
+
+describe('spendingByCategoryTool dimension alias and recipient value (#155)', () => {
+  it.each([
+    'recipient',
+    'RECIPIENT',
+    'Recipient',
+    ' recipient ',
+    'recipient_duns',
+    'RECIPIENT_DUNS',
+    ' recipient_duns ',
+  ])(
+    'normalizes category %j to recipient_duns on upstream request and both surfaces',
+    async (value) => {
+      mockSpendingByCategory.mockResolvedValue({
+        results: LIVE_RECIPIENT_ROWS,
+        page_metadata: { page: 1, hasNext: true },
+      });
+
+      const canonical = await runToolContract(spendingByCategoryTool, {
+        category: 'recipient_duns',
+        filters: FY2025_CONTRACTS,
+        limit: 3,
+      });
+      const normalized = await runToolContract(spendingByCategoryTool, {
+        category: value,
+        filters: FY2025_CONTRACTS,
+        limit: 3,
+      } as never);
+
+      expect(normalized.isError).toBeFalsy();
+      expect(mockSpendingByCategory.mock.lastCall?.[0]).toBe('recipient_duns');
+      expect(normalized.structuredContent).toEqual(canonical.structuredContent);
+      expect(normalized.structuredContent).toMatchObject({ category: 'recipient_duns' });
+      expect(textOf(normalized)).toBe(textOf(canonical));
+      expect(textOf(normalized)).toContain('## Spending by Category: recipient_duns');
+    },
+  );
+
+  it.each([
+    ['dimension: "naics"', { dimension: 'naics' }, 'naics'],
+    ['Dimension: "naics"', { Dimension: 'naics' }, 'naics'],
+    ['dimension: "NAICS"', { dimension: 'NAICS' }, 'naics'],
+    ['dimension: " naics "', { dimension: ' naics ' }, 'naics'],
+    ['dimension: "recipient"', { dimension: 'recipient' }, 'recipient_duns'],
+    ['dimension: "RECIPIENT"', { dimension: 'RECIPIENT' }, 'recipient_duns'],
+    ['Dimension: " recipient "', { Dimension: ' recipient ' }, 'recipient_duns'],
+  ])('accepts %s matching the canonical call', async (_label, args, expectedCategory) => {
+    mockSpendingByCategory.mockResolvedValue({
+      results:
+        expectedCategory === 'recipient_duns'
+          ? LIVE_RECIPIENT_ROWS
+          : [{ id: 1, code: '541512', name: 'IT', amount: 10 }],
+      page_metadata: { page: 1, hasNext: false },
+    });
+
+    const canonical = await runToolContract(spendingByCategoryTool, {
+      category: expectedCategory as (typeof CANONICAL_CATEGORIES)[number],
+    });
+    const aliased = await runToolContract(spendingByCategoryTool, args as never);
+
+    expect(aliased.isError).toBeFalsy();
+    expect(mockSpendingByCategory.mock.lastCall?.[0]).toBe(expectedCategory);
+    expect(aliased.structuredContent).toEqual(canonical.structuredContent);
+    expect(textOf(aliased)).toBe(textOf(canonical));
+  });
+
+  it('combines dimension="recipient" with mixed award_type_codes group names (#155 + #156)', async () => {
+    mockSpendingByCategory.mockResolvedValueOnce({
+      results: LIVE_RECIPIENT_ROWS,
+      page_metadata: { page: 1, hasNext: true },
+    });
+
+    const result = await runToolContract(spendingByCategoryTool, {
+      dimension: 'recipient',
+      filters: { keywords: ['satellite'], award_type_codes: 'contracts, grants' },
+      limit: 2,
+    } as never);
+
+    expect(result.isError).toBeFalsy();
+    expect(mockSpendingByCategory.mock.lastCall?.[0]).toBe('recipient_duns');
+    expect(mockSpendingByCategory.mock.lastCall?.[1]).toMatchObject({
+      filters: {
+        keywords: ['satellite'],
+        award_type_codes: ['A', 'B', 'C', 'D', '02', '03', '04', '05', 'F001', 'F002'],
+      },
+      limit: 2,
+    });
+    expect(result.structuredContent).toMatchObject({
+      category: 'recipient_duns',
+      applied_award_type_codes: 'A, B, C, D, 02, 03, 04, 05, F001, F002',
+    });
+    expect(textOf(result)).toContain('## Spending by Category: recipient_duns');
+  });
+
+  it('rejects dimension sent beside category with the alias conflict hint and zero service calls', async () => {
+    const result = await runToolContract(spendingByCategoryTool, {
+      dimension: 'naics',
+      category: 'psc',
+    } as never);
+
+    expect(result.isError).toBe(true);
+    expect(mockSpendingByCategory).not.toHaveBeenCalled();
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: -32602,
+        data: {
+          reason: 'invalid_arguments',
+          recovery: {
+            hint: 'dimension is an alias of category; send one of them, not both.',
+          },
+        },
+      },
+    });
+    expect(textOf(result)).toContain(
+      'dimension is an alias of category; send one of them, not both.',
+    );
+  });
+
+  it('rejects prototype-named and unknown strings alongside non-strings cleanly without service calls', async () => {
+    for (const bad of [
+      'foo',
+      'recipient_parent_duns',
+      'recipients',
+      'constructor',
+      '__proto__',
+      '',
+      '   ',
+      null,
+      123,
+      {},
+    ]) {
+      const result = await runToolContract(spendingByCategoryTool, { category: bad } as never);
+      expect(result.isError, String(bad)).toBe(true);
+      expect(result.structuredContent, String(bad)).toMatchObject({
+        error: { code: -32602, data: { reason: 'invalid_arguments' } },
+      });
+      expect(textOf(result), String(bad)).toContain('category: Invalid option');
+    }
+    expect(mockSpendingByCategory).not.toHaveBeenCalled();
+  });
+
+  it('advertises the exact ten-value enum without recipient or dimension in tools/list', async () => {
+    const { inputAliases, input, ...rest } = spendingByCategoryTool;
+    expect(inputAliases).toEqual({ dimension: 'category' });
+
+    const baselineInput = z.object({
+      ...input.shape,
+      category: z.enum(CANONICAL_CATEGORIES).describe(input.shape.category.description!),
+    });
+    const actual = await advertisedInputSchema(spendingByCategoryTool);
+    const baseline = await advertisedInputSchema(
+      tool(spendingByCategoryTool.name, { ...rest, input: baselineInput }),
+    );
+
+    expect(actual).toEqual(baseline);
+    expect(JSON.stringify(actual)).toBe(
+      JSON.stringify(
+        await advertisedInputSchema(tool(spendingByCategoryTool.name, { ...rest, input })),
+      ),
+    );
+    const props = actual.properties as Record<string, Record<string, unknown>>;
+    expect(Object.keys(props)).toEqual(['category', 'filters', 'limit', 'page']);
+    expect(props.category).toMatchObject({ type: 'string', enum: [...CANONICAL_CATEGORIES] });
+    expect((props.category?.enum as string[]) ?? []).not.toContain('recipient');
+    expect(props).not.toHaveProperty('dimension');
+    expect(actual.required).toEqual(['category']);
+    expect(actual.additionalProperties).toBe(false);
   });
 });
 

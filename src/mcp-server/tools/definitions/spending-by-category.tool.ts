@@ -35,8 +35,10 @@ import {
 } from './dates.js';
 import {
   AWARD_TYPE_GROUP_LIST,
+  AWARD_TYPE_GROUP_NAMES_LIST,
   analyticsTypeMismatch,
   applyLocationFilters,
+  awardTypeCodesField,
   buildFilters,
   CODE_FILTER_FIELDS,
   CONTRACT_FILTER_ENRICHMENT,
@@ -59,26 +61,46 @@ import { emptyPageNotice, formatPaginationLine } from './pagination.js';
 /** Upstream's page maximum; one above it answers HTTP 422. */
 const LIMIT = countLimit({ tool: 'usaspending_spending_by_category', default: 10, cap: 100 });
 
+const CATEGORIES = [
+  'naics',
+  'psc',
+  'awarding_agency',
+  'awarding_subagency',
+  'funding_agency',
+  'funding_subagency',
+  'cfda',
+  'recipient_duns',
+  'federal_account',
+  'defc',
+] as const;
+
+const CATEGORY_SET: ReadonlySet<string> = new Set(CATEGORIES);
+
+/**
+ * Normalizes case and surrounding whitespace for every canonical category (required
+ * because the framework skips `string_as_option`/`padded_string` repair on fields routed
+ * through `z.preprocess()`), and maps `"recipient"` to `"recipient_duns"`. Unknown and
+ * non-string values pass through unchanged so Zod's `Invalid option` / `Missing required
+ * field` rejections stay identical.
+ */
+function preprocessCategory(value: unknown): unknown {
+  if (typeof value !== 'string') return value;
+  const normalized = value.trim().toLowerCase();
+  if (normalized === 'recipient') return 'recipient_duns';
+  return CATEGORY_SET.has(normalized) ? normalized : value;
+}
+
 export const spendingByCategoryTool = tool('usaspending_spending_by_category', {
   title: 'Spending by Category',
   description:
     'Aggregate federal spending grouped by a specific dimension: NAICS industry code, PSC product/service code, awarding or funding agency or subagency, CFDA assistance program, recipient, federal account, or Disaster Emergency Fund Code (DEF). Returns top items with obligation amounts — useful for trend and breakdown analysis. Filter by keyword, award type, agency, recipient, NAICS code, Assistance Listing, PSC, DEF code, extent competed, set-aside, contract pricing, place of performance or recipient location, or date range. The contract filters extent_competed_type_codes, set_aside_type_codes, and contract_pricing_type_codes take the FPDS codes usaspending_get_award returns: 1–8 letters or digits, sent uppercased; an empty list is unset, several values match any of them, and an unknown code matches nothing. Only contracts and IDVs carry these codes, so a call whose award types are all assistance codes is rejected as contract_filters_type_mismatch. federal_account and defc amounts are whole transaction obligations, counted under every federal account or DEF code the award carries, so rows overlap and never sum to a total; on defc, filters.def_codes selects awards but the rows still list every code those awards carry. Chain NAICS, PSC, CFDA, and DEF codes back into these filters, into usaspending_search_awards filters, or into usaspending_autocomplete_filters lookups; a federal_account code (AGENCY-MAIN, e.g. 047-4534) opens in usaspending_get_federal_account. Agency rows carry agency_slug, which opens the agency in usaspending_get_agency — on a subagency row, its parent department. recipient_duns rows carry recipient_id, which opens the recipient profile in usaspending_get_recipient, and uei.',
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: true },
+  // Sibling breakdown tools (`usaspending_disaster_spending`, `usaspending_get_federal_account_breakdown`) name this axis `dimension`.
+  inputAliases: { dimension: 'category' },
 
   input: z.object({
     category: z
-      .enum([
-        'naics',
-        'psc',
-        'awarding_agency',
-        'awarding_subagency',
-        'funding_agency',
-        'funding_subagency',
-        'cfda',
-        'recipient_duns',
-        'federal_account',
-        'defc',
-      ])
+      .preprocess(preprocessCategory, z.enum(CATEGORIES))
       .describe(
         'Breakdown dimension: naics (industry), psc (product/service code), awarding_agency, awarding_subagency, funding_agency, funding_subagency, cfda (assistance programs), recipient_duns (recipients), federal_account (appropriations accounts; code is the AGENCY-MAIN account code usaspending_get_federal_account takes), or defc (Disaster Emergency Fund Codes; code is the DEF code the def_codes filters take). federal_account and defc amounts are whole transaction obligations, counted under every account or DEF code the award carries, so rows overlap and never sum to a total; on defc, filters.def_codes selects awards but the rows still list every code those awards carry.',
       ),
@@ -90,10 +112,9 @@ export const spendingByCategoryTool = tool('usaspending_spending_by_category', {
           .describe(
             'Full-text keyword filters; each effective term needs at least three characters (whitespace-only entries are ignored, and whitespace in nonblank keywords is significant)',
           ),
-        award_type_codes: z
-          .array(z.string())
-          .optional()
-          .describe(`Award type codes: ${AWARD_TYPE_GROUP_LIST}; groups may be mixed.`),
+        award_type_codes: awardTypeCodesField(
+          `Award type codes or group names (${AWARD_TYPE_GROUP_NAMES_LIST}; array or comma-separated string): ${AWARD_TYPE_GROUP_LIST}; groups may be mixed.`,
+        ),
         ...AGENCY_FILTER_FIELDS,
         recipient_id: z.string().optional().describe(RECIPIENT_FILTER_DESCRIPTION),
         naics_codes: z

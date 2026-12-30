@@ -15,7 +15,14 @@ import type {
 } from '@/services/usaspending/types.js';
 import { getUSASpendingService } from '@/services/usaspending/usaspending-service.js';
 import { countLimit, LimitClampSchema, limitClampTrailer } from './count-limit.js';
-import { CODE_FILTER_FIELDS, normalizeAwardTypeCodes, normalizeCodeFilters } from './filters.js';
+import {
+  AWARD_TYPE_GROUP_LIST,
+  AWARD_TYPE_GROUP_NAMES_LIST,
+  awardTypeCodesField,
+  CODE_FILTER_FIELDS,
+  normalizeAwardTypeCodes,
+  normalizeCodeFilters,
+} from './filters.js';
 import { formatCurrency } from './formatting.js';
 import { emptyPageNotice, formatPaginationLine } from './pagination.js';
 
@@ -127,7 +134,9 @@ export const disasterSpendingTool = tool('usaspending_disaster_spending', {
         def_codes: CODE_FILTER_FIELDS.def_codes.describe(
           'DEF codes, 1–3 letters or digits, sent uppercased. Optional for overview; required for breakdowns. Amount coverage is reported separately: award breakdowns and geography aggregate only the provider COVID grouping; matching rows and counts may include other codes. Overview and agency total cover all requested codes. Find codes in usaspending_autocomplete_filters with type def_code.',
         ),
-        award_type_codes: z.array(z.string()).optional().describe('Award type code filters'),
+        award_type_codes: awardTypeCodesField(
+          `Award type codes or group names (${AWARD_TYPE_GROUP_NAMES_LIST}; array or comma-separated string): ${AWARD_TYPE_GROUP_LIST}; groups may be mixed. Dimension cfda accepts assistance groups only (grants, direct_payments, loans, other). Ignored with a notice on overview and on agency with spending_type "total".`,
+        ),
         query: z
           .string()
           .optional()
@@ -154,6 +163,12 @@ export const disasterSpendingTool = tool('usaspending_disaster_spending', {
   enrichment: {
     applied_dimension: z.string().describe('Breakdown dimension applied'),
     applied_def_codes: z.string().optional().describe('DEF codes applied (comma-separated)'),
+    applied_award_type_codes: z
+      .string()
+      .optional()
+      .describe(
+        'Award type codes sent, comma-separated (omitted on overview and on agency with spending_type "total")',
+      ),
     applied_query: z.string().optional().describe('Trimmed recipient query sent upstream'),
     totalCount: z
       .number()
@@ -371,6 +386,10 @@ export const disasterSpendingTool = tool('usaspending_disaster_spending', {
     const awardTypeCodes = normalizeAwardTypeCodes(input.filters?.award_type_codes);
     const notices: string[] = [];
     const query = input.filters?.query?.trim();
+    const awardTypeIgnoredForAgencyTotal =
+      Boolean(awardTypeCodes) && input.dimension === 'agency' && input.spending_type === 'total';
+    const awardTypeApplies =
+      Boolean(awardTypeCodes) && input.dimension !== 'overview' && !awardTypeIgnoredForAgencyTotal;
     const ignoredFilters: string[] = [];
     if (query && input.dimension !== 'recipient') ignoredFilters.push('filters.query');
     if (input.filters?.geo_layer && input.dimension !== 'geography')
@@ -379,13 +398,19 @@ export const disasterSpendingTool = tool('usaspending_disaster_spending', {
       ignoredFilters.push('filters.award_type_codes');
     if (ignoredFilters.length)
       notices.push(`Ignored for dimension "${input.dimension}": ${ignoredFilters.join(', ')}.`);
+    if (awardTypeIgnoredForAgencyTotal)
+      notices.push(
+        'Ignored for dimension "agency" with spending_type "total": filters.award_type_codes (total spending includes direct non-award activity; use spending_type "award" to filter by award type).',
+      );
     if (defCodes?.length) ctx.enrich({ applied_def_codes: defCodes.join(', ') });
+    if (awardTypeApplies && awardTypeCodes)
+      ctx.enrich({ applied_award_type_codes: awardTypeCodes.join(', ') });
     if (query && input.dimension === 'recipient') ctx.enrich({ applied_query: query });
 
     const baseBody: Record<string, unknown> = {};
     const filterBody: Record<string, unknown> = {};
     if (defCodes?.length) filterBody.def_codes = defCodes;
-    if (awardTypeCodes) filterBody.award_type_codes = awardTypeCodes;
+    if (awardTypeApplies && awardTypeCodes) filterBody.award_type_codes = awardTypeCodes;
     if (query && input.dimension === 'recipient') filterBody.query = query;
     if (Object.keys(filterBody).length > 0) baseBody.filter = filterBody;
 

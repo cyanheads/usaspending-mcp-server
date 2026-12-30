@@ -151,6 +151,30 @@ export const AWARD_TYPE_GROUP_LIST = (Object.keys(AWARD_TYPE_CODES) as AwardType
   .map((group) => `${AWARD_TYPE_CODES[group].join('/')} (${AWARD_TYPE_GROUP_LABELS[group]})`)
   .join(', ');
 
+/** Canonical group names accepted by `award_type_codes`, in `AWARD_TYPE_CODES` order. */
+export const AWARD_TYPE_GROUP_NAMES_LIST = Object.keys(AWARD_TYPE_CODES).join(', ');
+
+/**
+ * Group name aliases mapped to their full `AWARD_TYPE_CODES` lists. Keyed on the
+ * lowercased, separator-normalized form (`[\s_-]+` → `_`) in a `Map` so untrusted
+ * strings like `constructor` or `__proto__` never hit `Object.prototype`.
+ */
+const AWARD_TYPE_GROUP_ALIASES: ReadonlyMap<string, readonly string[]> = new Map([
+  ['contracts', AWARD_TYPE_CODES.contracts],
+  ['contract', AWARD_TYPE_CODES.contracts],
+  ['idvs', AWARD_TYPE_CODES.idvs],
+  ['idv', AWARD_TYPE_CODES.idvs],
+  ['grants', AWARD_TYPE_CODES.grants],
+  ['grant', AWARD_TYPE_CODES.grants],
+  ['direct_payments', AWARD_TYPE_CODES.direct_payments],
+  ['direct_payment', AWARD_TYPE_CODES.direct_payments],
+  ['loans', AWARD_TYPE_CODES.loans],
+  ['loan', AWARD_TYPE_CODES.loans],
+  ['other', AWARD_TYPE_CODES.other],
+  ['other_assistance', AWARD_TYPE_CODES.other],
+  ['other_financial_assistance', AWARD_TYPE_CODES.other],
+]);
+
 /** Contract and IDV award type codes — the awards that carry a PSC and no Assistance Listing. */
 export const PROCUREMENT_AWARD_TYPE_CODES: ReadonlySet<string> = new Set([
   ...AWARD_TYPE_CODES.contracts,
@@ -168,13 +192,80 @@ export const ASSISTANCE_AWARD_TYPE_CODES: ReadonlySet<string> = new Set([
   ...AWARD_TYPE_CODES.other,
 ]);
 
-/** Trims and uppercases award type codes, dropping blanks; returns undefined when none remain. */
+/**
+ * Trims, expands award-type group names, uppercases codes, drops blanks, and
+ * deduplicates in first-seen order; returns undefined when none remain.
+ */
 export function normalizeAwardTypeCodes(
   codes: readonly string[] | undefined,
 ): string[] | undefined {
   if (!codes?.length) return undefined;
-  const normalized = codes.map((code) => code.trim().toUpperCase()).filter(Boolean);
-  return normalized.length ? normalized : undefined;
+  const seen = new Set<string>();
+  for (const raw of codes) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const expanded = AWARD_TYPE_GROUP_ALIASES.get(trimmed.toLowerCase().replace(/[\s_-]+/g, '_'));
+    if (expanded) {
+      for (const code of expanded) seen.add(code);
+    } else {
+      seen.add(trimmed.toUpperCase());
+    }
+  }
+  return seen.size ? [...seen] : undefined;
+}
+
+/**
+ * Turns blank strings (`""`, `"   "`) into `undefined`, leaves strings whose
+ * trimmed form opens `[` or `{` untouched for framework JSON repair (preserving
+ * `'["02","03"]'` and `' [ "02", "03" ] '`, rejecting `'[02,03]'` and `'{"a":1}'`),
+ * splits any other string on `,` (covering comma lists and lone tokens), and
+ * rejects bare numbers with a custom issue so framework `integer_as_string`
+ * repair cannot turn `{ award_type_codes: 123 }` into `["123"]` while `[123]`
+ * still repairs element-wise.
+ */
+function preprocessAwardTypeCodes(value: unknown, ctx: z.RefinementCtx): unknown {
+  if (typeof value === 'number') {
+    ctx.addIssue({
+      code: 'custom',
+      message: 'Invalid input: expected array, received number',
+    });
+    return z.NEVER;
+  }
+  if (typeof value !== 'string') return value;
+  const trimmed = value.trim();
+  if (trimmed === '') return undefined;
+  if (trimmed.startsWith('[') || trimmed.startsWith('{')) return value;
+  return value.split(',');
+}
+
+/**
+ * Shared optional `award_type_codes` schema for analytics, disaster spending,
+ * and nested `search_awards` `filters`. Keeps `.optional()` inside
+ * `z.preprocess()` and `.describe()` outside so `tools/list` advertises
+ * `type: "array"` of `string`.
+ */
+export function awardTypeCodesField(description: string) {
+  return z
+    .preprocess(preprocessAwardTypeCodes, z.array(z.string()).optional())
+    .describe(description);
+}
+
+/**
+ * Shared defaulting `award_type_codes` schema for top-level
+ * `usaspending_search_awards`. Keeps `.min(1).default(...)` inside
+ * `z.preprocess()` and `.describe()` outside so `tools/list` keeps
+ * `type: "array"`, `minItems: 1`, and `default: ["A", "B", "C", "D"]`.
+ */
+export function defaultAwardTypeCodesField(description: string) {
+  return z
+    .preprocess(
+      preprocessAwardTypeCodes,
+      z
+        .array(z.string())
+        .min(1)
+        .default([...AWARD_TYPE_CODES.contracts]),
+    )
+    .describe(description);
 }
 
 /**

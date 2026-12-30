@@ -36,8 +36,10 @@ import {
 } from './dates.js';
 import {
   AWARD_TYPE_GROUP_LIST,
+  AWARD_TYPE_GROUP_NAMES_LIST,
   analyticsTypeMismatch,
   applyLocationFilters,
+  awardTypeCodesField,
   buildFilters,
   CODE_FILTER_FIELDS,
   CONTRACT_FILTER_ENRICHMENT,
@@ -65,12 +67,9 @@ const SpendingFiltersSchema = z
       .describe(
         'Full-text keyword filters; each effective term needs at least three characters (whitespace-only entries are ignored, and whitespace in nonblank keywords is significant)',
       ),
-    award_type_codes: z
-      .array(z.string())
-      .optional()
-      .describe(
-        `Award type codes: ${AWARD_TYPE_GROUP_LIST}. Groups may be mixed here. Omit to aggregate every type.`,
-      ),
+    award_type_codes: awardTypeCodesField(
+      `Award type codes or group names (${AWARD_TYPE_GROUP_NAMES_LIST}; array or comma-separated string): ${AWARD_TYPE_GROUP_LIST}. Groups may be mixed here. Omit to aggregate every type.`,
+    ),
     ...AGENCY_FILTER_FIELDS,
     recipient_id: z.string().optional().describe(RECIPIENT_FILTER_DESCRIPTION),
     naics_codes: z

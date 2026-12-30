@@ -1339,4 +1339,197 @@ describe('disasterSpendingTool award_type_codes normalization (#149)', () => {
       'Ignored for dimension "overview": filters.award_type_codes.',
     );
   });
+
+  it('expands group names and comma lists, echoes applied_award_type_codes on breakdowns, and omits it on overview (#156)', async () => {
+    const GRANTS = ['02', '03', '04', '05', 'F001', 'F002'];
+    const GRANTS_TEXT = GRANTS.join(', ');
+    const textOf = (res: Awaited<ReturnType<typeof runToolContract>>) =>
+      res.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
+    const sentFilter = (body: unknown) =>
+      (body as { filter?: Record<string, unknown> } | undefined)?.filter;
+
+    mockGetDisasterByAgency.mockResolvedValueOnce({
+      results: [{ id: '1', code: '097', description: 'DoD', obligation: 100 }],
+      page_metadata: { hasNext: false, page: 1, total: 1, limit: 10 },
+    });
+    const agency = await runToolContract(disasterSpendingTool, {
+      dimension: 'agency',
+      filters: { def_codes: ['L'], award_type_codes: 'grants, 02' },
+    });
+    expect(agency.isError).toBeFalsy();
+    expect(sentFilter(mockGetDisasterByAgency.mock.calls[0]?.[1])?.award_type_codes).toEqual(
+      GRANTS,
+    );
+    expect(agency.structuredContent).toMatchObject({ applied_award_type_codes: GRANTS_TEXT });
+    expect(textOf(agency)).toContain(`**applied_award_type_codes:** \`${GRANTS_TEXT}\``);
+
+    mockGetDisasterByCfda.mockResolvedValueOnce({
+      results: [{ id: '1', code: '93.866', description: 'Aging Research', obligation: 50 }],
+      page_metadata: { hasNext: false, page: 1, total: 1, limit: 10 },
+    });
+    const cfda = await runToolContract(disasterSpendingTool, {
+      dimension: 'cfda',
+      filters: { def_codes: ['L'], award_type_codes: 'direct-payment' },
+    });
+    expect(cfda.isError).toBeFalsy();
+    expect(sentFilter(mockGetDisasterByCfda.mock.calls[0]?.[0])?.award_type_codes).toEqual([
+      '06',
+      '10',
+      'F006',
+      'F007',
+    ]);
+    expect(cfda.structuredContent).toMatchObject({
+      applied_award_type_codes: '06, 10, F006, F007',
+    });
+    expect(textOf(cfda)).toContain('**applied_award_type_codes:** `06, 10, F006, F007`');
+
+    mockGetDisasterByRecipient.mockResolvedValueOnce({
+      results: [{ id: 'abc-R', name: 'Acme', obligation: 25 }],
+      page_metadata: { hasNext: false, page: 1, total: 1, limit: 10 },
+    });
+    const recipient = await runToolContract(disasterSpendingTool, {
+      dimension: 'recipient',
+      filters: { def_codes: ['L'], award_type_codes: ['other financial assistance'] },
+    });
+    expect(recipient.isError).toBeFalsy();
+    expect(sentFilter(mockGetDisasterByRecipient.mock.calls[0]?.[1])?.award_type_codes).toEqual([
+      '09',
+      '11',
+      '-1',
+      'F005',
+      'F008',
+      'F009',
+      'F010',
+    ]);
+    expect(recipient.structuredContent).toMatchObject({
+      applied_award_type_codes: '09, 11, -1, F005, F008, F009, F010',
+    });
+    expect(textOf(recipient)).toContain(
+      '**applied_award_type_codes:** `09, 11, -1, F005, F008, F009, F010`',
+    );
+
+    mockGetDisasterByGeography.mockResolvedValueOnce({
+      results: [{ shape_code: 'WA', display_name: 'Washington', amount: 50 }],
+    });
+    const geography = await runToolContract(disasterSpendingTool, {
+      dimension: 'geography',
+      filters: { def_codes: ['L'], award_type_codes: 'contracts, loans' },
+    });
+    expect(geography.isError).toBeFalsy();
+    expect(geography.structuredContent).toMatchObject({
+      applied_award_type_codes: 'A, B, C, D, 07, 08, F003, F004',
+    });
+    expect(textOf(geography)).toContain(
+      '**applied_award_type_codes:** `A, B, C, D, 07, 08, F003, F004`',
+    );
+
+    // Blank string on breakdown omits applied_award_type_codes and sends no award_type_codes.
+    mockGetDisasterByAgency.mockResolvedValueOnce({
+      results: [],
+      page_metadata: { hasNext: false, page: 1, total: 0, limit: 10 },
+    });
+    const blankBreakdown = await runToolContract(disasterSpendingTool, {
+      dimension: 'agency',
+      filters: { def_codes: ['L'], award_type_codes: '   ' },
+    });
+    expect(blankBreakdown.isError).toBeFalsy();
+    expect(blankBreakdown.structuredContent).not.toHaveProperty('applied_award_type_codes');
+    expect(sentFilter(mockGetDisasterByAgency.mock.calls[1]?.[1])).toEqual({ def_codes: ['L'] });
+
+    // Overview omits applied_award_type_codes while noting nonblank codes and ignoring blank strings.
+    mockGetDisasterOverview.mockResolvedValueOnce({ total_budget_authority: 1, spending: {} });
+    const overviewWithCodes = await runToolContract(disasterSpendingTool, {
+      dimension: 'overview',
+      filters: { award_type_codes: 'grants' },
+    });
+    expect(overviewWithCodes.isError).toBeFalsy();
+    expect(overviewWithCodes.structuredContent).not.toHaveProperty('applied_award_type_codes');
+    expect(textOf(overviewWithCodes)).not.toContain('applied_award_type_codes');
+    expect((overviewWithCodes.structuredContent as { notice?: string }).notice).toContain(
+      'Ignored for dimension "overview": filters.award_type_codes.',
+    );
+
+    mockGetDisasterOverview.mockResolvedValueOnce({ total_budget_authority: 1, spending: {} });
+    const overviewBlank = await runToolContract(disasterSpendingTool, {
+      dimension: 'overview',
+      filters: { award_type_codes: '   ' },
+    });
+    expect(overviewBlank.isError).toBeFalsy();
+    expect(overviewBlank.structuredContent).not.toHaveProperty('applied_award_type_codes');
+    expect((overviewBlank.structuredContent as { notice?: string }).notice).toBeUndefined();
+  });
+
+  it('ignores nonblank award_type_codes with a notice on agency spending_type=total and omits applied_award_type_codes (#156)', async () => {
+    const textOf = (res: Awaited<ReturnType<typeof runToolContract>>) =>
+      res.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
+    const sentFilter = (body: unknown) =>
+      (body as { filter?: Record<string, unknown> } | undefined)?.filter;
+
+    mockGetDisasterByAgency.mockResolvedValueOnce({
+      results: [{ id: '1', code: '075', description: 'HHS', obligation: 100 }],
+      page_metadata: { hasNext: false, page: 1, total: 1, limit: 10 },
+    });
+    const agencyTotal = await runToolContract(disasterSpendingTool, {
+      dimension: 'agency',
+      spending_type: 'total',
+      filters: { def_codes: ['L'], award_type_codes: 'contracts' },
+    });
+    expect(agencyTotal.isError).toBeFalsy();
+    expect(sentFilter(mockGetDisasterByAgency.mock.calls[0]?.[1])).toEqual({ def_codes: ['L'] });
+    expect(agencyTotal.structuredContent).not.toHaveProperty('applied_award_type_codes');
+    expect(textOf(agencyTotal)).not.toContain('applied_award_type_codes');
+    const totalNotice = (agencyTotal.structuredContent as { notice?: string }).notice;
+    expect(totalNotice).toContain(
+      'Ignored for dimension "agency" with spending_type "total": filters.award_type_codes',
+    );
+    expect(textOf(agencyTotal)).toContain(
+      'Ignored for dimension "agency" with spending_type "total": filters.award_type_codes',
+    );
+
+    // Blank award_type_codes on agency total emits no ignored-filter notice.
+    mockGetDisasterByAgency.mockResolvedValueOnce({
+      results: [{ id: '1', code: '075', description: 'HHS', obligation: 100 }],
+      page_metadata: { hasNext: false, page: 1, total: 1, limit: 10 },
+    });
+    const agencyTotalBlank = await runToolContract(disasterSpendingTool, {
+      dimension: 'agency',
+      spending_type: 'total',
+      filters: { def_codes: ['L'], award_type_codes: '   ' },
+    });
+    expect(agencyTotalBlank.isError).toBeFalsy();
+    expect(agencyTotalBlank.structuredContent).not.toHaveProperty('applied_award_type_codes');
+    expect((agencyTotalBlank.structuredContent as { notice?: string }).notice).toBeUndefined();
+
+    // Combining query and award_type_codes on agency total reports both ignored filters.
+    mockGetDisasterByAgency.mockResolvedValueOnce({
+      results: [{ id: '1', code: '075', description: 'HHS', obligation: 100 }],
+      page_metadata: { hasNext: false, page: 1, total: 1, limit: 10 },
+    });
+    const combined = await runToolContract(disasterSpendingTool, {
+      dimension: 'agency',
+      spending_type: 'total',
+      filters: { def_codes: ['L'], query: 'acme', award_type_codes: 'grants' },
+    });
+    expect(combined.isError).toBeFalsy();
+    const combinedNotice = (combined.structuredContent as { notice?: string }).notice ?? '';
+    expect(combinedNotice).toContain('Ignored for dimension "agency": filters.query.');
+    expect(combinedNotice).toContain(
+      'Ignored for dimension "agency" with spending_type "total": filters.award_type_codes',
+    );
+  });
+
+  it('advertises filters.award_type_codes as array of strings naming groups and cfda assistance-only scope (#156)', () => {
+    const filtersNode = advertisedProperty(disasterSpendingTool.input, 'filters') as {
+      properties: Record<string, Record<string, unknown>>;
+    };
+    const node = filtersNode.properties.award_type_codes!;
+    expect(node).toMatchObject({ type: 'array', items: { type: 'string' } });
+    const desc = String(node.description);
+    for (const group of ['contracts', 'idvs', 'grants', 'direct_payments', 'loans', 'other']) {
+      expect(desc).toContain(group);
+    }
+    expect(desc).toContain('cfda');
+    expect(desc).toMatch(/assistance/i);
+    expect(desc).toContain('spending_type "total"');
+  });
 });

@@ -5,10 +5,9 @@
 
 import { tool } from '@cyanheads/mcp-ts-core';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
-import type { AnyToolDefinition } from '@cyanheads/mcp-ts-core/tools';
-import { createWorkerHandler } from '@cyanheads/mcp-ts-core/worker';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { searchRecipientsTool } from '@/mcp-server/tools/definitions/search-recipients.tool.js';
+import { advertisedInputSchema } from '../helpers/advertised-schema.js';
 import { advertisedProperty, loadWithClampLimits } from '../helpers/clamp-mode.js';
 import { markdownText } from '../helpers/markdown-text.js';
 
@@ -19,12 +18,12 @@ vi.mock('@/services/usaspending/usaspending-service.js', () => ({
 }));
 
 /**
- * Sibling tools' spellings of the recipient name (#134): `recipient_name` is the
- * usaspending_search_awards filter, `search_text` the usaspending_autocomplete_filters
- * field. Each call runs through the framework's argument parse, where the rewrite and
- * the alias-beside-target rejection happen.
+ * Common and sibling-tool spellings of the recipient text (#134, #154, #158): `recipient_name`
+ * is the usaspending_search_awards filter, `search_text` the usaspending_autocomplete_filters
+ * field, and `query` / `recipient` are natural single-text aliases. Each call runs through the
+ * framework's argument parse, where the rewrite and the alias-beside-target rejection happen.
  */
-describe('keyword aliases (#134)', () => {
+describe('keyword aliases (#134, #154, #158)', () => {
   afterEach(() => {
     mockSearchRecipients.mockReset();
   });
@@ -39,7 +38,7 @@ describe('keyword aliases (#134)', () => {
     page_metadata: { page: 1, total: 1311, hasNext: true },
   };
 
-  it.each(['name', 'recipient_name', 'search_text'])(
+  it.each(['name', 'query', 'Query', 'recipient', 'Recipient', 'recipient_name', 'search_text'])(
     '%s returns the rows and page_metadata keyword returns, sending keyword upstream',
     async (alias) => {
       mockSearchRecipients.mockResolvedValue(page);
@@ -61,7 +60,7 @@ describe('keyword aliases (#134)', () => {
     },
   );
 
-  it.each(['name', 'recipient_name', 'search_text'])(
+  it.each(['name', 'query', 'recipient', 'recipient_name', 'search_text'])(
     'rejects %s sent beside keyword, naming it as an alias, before the handler',
     async (alias) => {
       const result = await runToolContract(searchRecipientsTool, {
@@ -70,7 +69,9 @@ describe('keyword aliases (#134)', () => {
       });
 
       expect(result.isError).toBe(true);
-      expect(result.structuredContent).toMatchObject({ error: { code: -32602 } });
+      expect(result.structuredContent).toMatchObject({
+        error: { code: -32602, data: { reason: 'invalid_arguments' } },
+      });
       expect(text(result)).toContain(
         `${alias} is an alias of keyword; send one of them, not both.`,
       );
@@ -78,73 +79,156 @@ describe('keyword aliases (#134)', () => {
     },
   );
 
-  it('still rejects an undeclared key by name', async () => {
-    const result = await runToolContract(searchRecipientsTool, { recipient: 'CACI' } as never);
+  it.each([
+    [
+      { query: 'Leidos', name: 'Lockheed' },
+      'query and name are aliases of keyword; send one of them, not both.',
+    ],
+    [
+      { query: 'Leidos', recipient: 'Lockheed' },
+      'query and recipient are aliases of keyword; send one of them, not both.',
+    ],
+  ])('rejects two aliases sent together (%j) before the handler', async (args, expectedHint) => {
+    const result = await runToolContract(searchRecipientsTool, args as never);
 
     expect(result.isError).toBe(true);
-    expect(text(result)).toContain('recipient');
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: -32602,
+        data: {
+          reason: 'invalid_arguments',
+          recovery: { hint: expect.stringContaining(expectedHint) },
+        },
+      },
+    });
+    expect(text(result)).toContain(expectedHint);
+    expect(mockSearchRecipients).not.toHaveBeenCalled();
+  });
+
+  it.each(['query', 'recipient'])(
+    'preserves blank-keyword disclosure, min(1) empty rejection, and integer_as_string through %s',
+    async (alias) => {
+      mockSearchRecipients.mockResolvedValue(page);
+
+      const canonicalBlank = await runToolContract(searchRecipientsTool, { keyword: '   ' });
+      const aliasedBlank = await runToolContract(searchRecipientsTool, { [alias]: '   ' } as never);
+      expect(aliasedBlank.isError).toBeFalsy();
+      expect(mockSearchRecipients.mock.calls.map((call) => call[0])).toEqual([
+        { limit: 10, page: 1 },
+        { limit: 10, page: 1 },
+      ]);
+      expect(aliasedBlank.structuredContent).toEqual(canonicalBlank.structuredContent);
+      expect(text(aliasedBlank)).toBe(text(canonicalBlank));
+      expect(aliasedBlank.structuredContent).toMatchObject({
+        notice: expect.stringContaining('keyword was blank after trimming'),
+      });
+
+      const intAliased = await runToolContract(searchRecipientsTool, { [alias]: 12345 } as never);
+      expect(intAliased.isError).toBeFalsy();
+      expect(mockSearchRecipients).toHaveBeenLastCalledWith(
+        { keyword: '12345', limit: 10, page: 1 },
+        expect.anything(),
+      );
+
+      mockSearchRecipients.mockClear();
+      const emptyAliased = await runToolContract(searchRecipientsTool, { [alias]: '' } as never);
+      expect(emptyAliased.isError).toBe(true);
+      expect(emptyAliased.structuredContent).toMatchObject({
+        error: { code: -32602, data: { reason: 'invalid_arguments' } },
+      });
+      expect(text(emptyAliased)).toContain('>=1 characters');
+      expect(mockSearchRecipients).not.toHaveBeenCalled();
+    },
+  );
+
+  it('still rejects an undeclared key by name', async () => {
+    const result = await runToolContract(searchRecipientsTool, { company: 'CACI' } as never);
+
+    expect(result.isError).toBe(true);
+    expect(text(result)).toContain('company');
     expect(text(result)).toMatch(/Unrecognized key/);
     expect(mockSearchRecipients).not.toHaveBeenCalled();
   });
 
-  /**
-   * The `inputSchema` `tools/list` returns for one tool, from a server built on that
-   * definition alone: the framework's Worker handler registers it as `createApp()` does,
-   * and the SDK answers a stateless 2026-07-28 `tools/list` request.
-   */
-  const advertisedInputSchema = async (definition: AnyToolDefinition) => {
-    // The handler marks the process serverless and HTTP and copies LOG_LEVEL in.
-    for (const name of ['IS_SERVERLESS', 'MCP_TRANSPORT_TYPE', 'MCP_LOG_LEVEL']) {
-      vi.stubEnv(name, undefined);
-    }
-    try {
-      const worker = createWorkerHandler({ name: 'usaspending-mcp-server', tools: [definition] });
-      const response = await worker.fetch(
-        new Request('http://localhost/mcp', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Accept: 'application/json, text/event-stream',
-            'MCP-Protocol-Version': '2026-07-28',
-            'Mcp-Method': 'tools/list',
-          },
-          body: JSON.stringify({
-            jsonrpc: '2.0',
-            id: 1,
-            method: 'tools/list',
-            params: {
-              _meta: {
-                'io.modelcontextprotocol/protocolVersion': '2026-07-28',
-                'io.modelcontextprotocol/clientCapabilities': {},
-              },
-            },
-          }),
-        }),
-        { LOG_LEVEL: 'error' },
-        { waitUntil: () => undefined, passThroughOnException: () => undefined },
-      );
-      const { result } = (await response.json()) as {
-        result: { tools: { name: string; inputSchema: Record<string, unknown> }[] };
-      };
-      expect(result.tools.map((t) => t.name)).toEqual([definition.name]);
-      return result.tools[0]!.inputSchema;
-    } finally {
-      vi.unstubAllEnvs();
-    }
-  };
+  it('characterizes existing keyword coercions, blank/empty/null handling, and two-alias conflicts', async () => {
+    mockSearchRecipients.mockResolvedValue(page);
+
+    const caseFolded = await runToolContract(searchRecipientsTool, { Keyword: 'CACI' } as never);
+    expect(caseFolded.isError).toBeFalsy();
+    expect(mockSearchRecipients).toHaveBeenLastCalledWith(
+      { keyword: 'CACI', limit: 10, page: 1 },
+      expect.anything(),
+    );
+
+    const aliasCaseFolded = await runToolContract(searchRecipientsTool, { Name: 'CACI' } as never);
+    expect(aliasCaseFolded.isError).toBeFalsy();
+    expect(mockSearchRecipients).toHaveBeenLastCalledWith(
+      { keyword: 'CACI', limit: 10, page: 1 },
+      expect.anything(),
+    );
+
+    const intKeyword = await runToolContract(searchRecipientsTool, { keyword: 12345 } as never);
+    expect(intKeyword.isError).toBeFalsy();
+    expect(mockSearchRecipients).toHaveBeenLastCalledWith(
+      { keyword: '12345', limit: 10, page: 1 },
+      expect.anything(),
+    );
+
+    const blankKeyword = await runToolContract(searchRecipientsTool, { keyword: '   ' });
+    expect(blankKeyword.isError).toBeFalsy();
+    expect(mockSearchRecipients).toHaveBeenLastCalledWith(
+      { limit: 10, page: 1 },
+      expect.anything(),
+    );
+    expect(blankKeyword.structuredContent).toMatchObject({
+      notice: expect.stringContaining('keyword was blank after trimming'),
+    });
+
+    mockSearchRecipients.mockClear();
+
+    const emptyKeyword = await runToolContract(searchRecipientsTool, { keyword: '' });
+    expect(emptyKeyword.isError).toBe(true);
+    expect(emptyKeyword.structuredContent).toMatchObject({
+      error: { code: -32602, data: { reason: 'invalid_arguments' } },
+    });
+    expect(text(emptyKeyword)).toContain('>=1 characters');
+
+    const nullKeyword = await runToolContract(searchRecipientsTool, { keyword: null } as never);
+    expect(nullKeyword.isError).toBe(true);
+    expect(nullKeyword.structuredContent).toMatchObject({
+      error: { code: -32602, data: { reason: 'invalid_arguments' } },
+    });
+
+    const twoAliases = await runToolContract(searchRecipientsTool, {
+      name: 'Leidos',
+      search_text: 'Lockheed',
+    } as never);
+    expect(twoAliases.isError).toBe(true);
+    expect(twoAliases.structuredContent).toMatchObject({
+      error: { code: -32602, data: { reason: 'invalid_arguments' } },
+    });
+    expect(text(twoAliases)).toContain(
+      'name and search_text are aliases of keyword; send one of them, not both.',
+    );
+    expect(mockSearchRecipients).not.toHaveBeenCalled();
+  });
 
   it('advertises in tools/list the inputSchema the same tool advertises without aliases, with no alias property', async () => {
     const { inputAliases, ...rest } = searchRecipientsTool;
     expect(inputAliases).toEqual({
       name: 'keyword',
+      query: 'keyword',
+      recipient: 'keyword',
       recipient_name: 'keyword',
       search_text: 'keyword',
     });
 
     const schema = await advertisedInputSchema(searchRecipientsTool);
 
-    expect(schema).toEqual(await advertisedInputSchema(tool(searchRecipientsTool.name, rest)));
-    // The declared keys alone: no alias (name, recipient_name, search_text) is advertised.
+    expect(JSON.stringify(schema)).toBe(
+      JSON.stringify(await advertisedInputSchema(tool(searchRecipientsTool.name, rest))),
+    );
+    // The declared keys alone: no alias (name, query, recipient, recipient_name, search_text) is advertised.
     expect(Object.keys(schema.properties as object)).toEqual([
       'keyword',
       'award_type',

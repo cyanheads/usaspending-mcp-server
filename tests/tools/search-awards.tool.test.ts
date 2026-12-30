@@ -3,7 +3,7 @@
  * @module tests/tools/search-awards.tool.test
  */
 
-import { z } from '@cyanheads/mcp-ts-core';
+import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
 import {
   createMockContext,
@@ -13,6 +13,7 @@ import {
 } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { searchAwardsTool } from '@/mcp-server/tools/definitions/search-awards.tool.js';
+import { advertisedInputSchema } from '../helpers/advertised-schema.js';
 import { advertisedProperty, loadWithClampLimits } from '../helpers/clamp-mode.js';
 import { markdownText } from '../helpers/markdown-text.js';
 import { contentText, renderedContentText } from '../helpers/tool-result.js';
@@ -2125,9 +2126,16 @@ describe('searchAwardsTool matches_by_group (#125)', () => {
 
   it.each([
     {
-      label: 'award_type_codes span groups',
+      label: 'award_type_codes span known groups (#157)',
       args: { keyword: 'quantum computing', award_type_codes: ['A', '02'] },
+      reason: 'mixed_award_type_groups',
+      expectSearchCall: false,
+    },
+    {
+      label: 'award_type_codes contain an unrecognized code',
+      args: { keyword: 'quantum computing', award_type_codes: ['A', 'UNKNOWN'] },
       reason: 'upstream_error',
+      expectSearchCall: true,
     },
     {
       label: 'a contract filter meets assistance codes (#119)',
@@ -2137,20 +2145,24 @@ describe('searchAwardsTool matches_by_group (#125)', () => {
         set_aside_type_codes: ['SBA'],
       },
       reason: 'contract_filters_type_mismatch',
+      expectSearchCall: false,
     },
-  ])('sends neither count when $label', async ({ args, reason }) => {
-    mockSearchAwards.mockRejectedValueOnce(
-      new McpError(
-        JsonRpcErrorCode.ValidationError,
-        'USAspending rejected POST search/spending_by_award/ (HTTP 422): award_type_codes span groups.',
-        { reason: 'upstream_error', retryable: false },
-      ),
-    );
+  ])('sends neither count when $label', async ({ args, reason, expectSearchCall }) => {
+    if (expectSearchCall) {
+      mockSearchAwards.mockRejectedValueOnce(
+        new McpError(
+          JsonRpcErrorCode.ValidationError,
+          'USAspending rejected POST search/spending_by_award/ (HTTP 422): invalid award_type_codes.',
+          { reason: 'upstream_error', retryable: false },
+        ),
+      );
+    }
 
     const result = await runToolContract(searchAwardsTool, args);
 
     expect(result.isError).toBe(true);
     expect(result.structuredContent).toMatchObject({ error: { data: { reason } } });
+    expect(mockSearchAwards).toHaveBeenCalledTimes(expectSearchCall ? 1 : 0);
     expect(mockCountAwards).not.toHaveBeenCalled();
   });
 
@@ -2992,5 +3004,391 @@ describe('searchAwardsTool blank optional inputs and description alignment (#147
     expect(desc).toContain('UEI');
     expect(desc).toContain('DUNS');
     expect(desc).not.toContain('recipient_search_text');
+  });
+
+  it('characterizes existing keyword and recipient_name coercions, rejections, and tools/list schema', async () => {
+    const intKw = await run({ keyword: 12345 });
+    expect(intKw.isError).toBeFalsy();
+    expect((searchSent().filters as Record<string, unknown>).keywords).toEqual(['12345']);
+    expect(intKw.structuredContent).toMatchObject({ applied_keyword: '12345' });
+
+    const nullKw = await run({ keyword: null });
+    expect(nullKw.isError).toBeFalsy();
+    expect(searchSent().filters).not.toHaveProperty('keywords');
+    expect(nullKw.structuredContent).not.toHaveProperty('applied_keyword');
+
+    const emptyKw = await run({ keyword: '' });
+    expect(emptyKw.isError).toBeFalsy();
+    expect(searchSent().filters).not.toHaveProperty('keywords');
+    expect(emptyKw.structuredContent).not.toHaveProperty('applied_keyword');
+
+    const foldedKw = await run({ Keyword: 'quantum computing' });
+    expect(foldedKw.isError).toBeFalsy();
+    expect((searchSent().filters as Record<string, unknown>).keywords).toEqual([
+      'quantum computing',
+    ]);
+
+    const foldedRec = await run({ recipientName: 'Lockheed Martin' });
+    expect(foldedRec.isError).toBeFalsy();
+    expect((searchSent().filters as Record<string, unknown>).recipient_search_text).toEqual([
+      'Lockheed Martin',
+    ]);
+    expect(foldedRec.structuredContent).toMatchObject({
+      applied_recipient_name: 'Lockheed Martin',
+    });
+
+    const intRec = await run({ recipient_name: 12345 });
+    expect(intRec.isError).toBeFalsy();
+    expect((searchSent().filters as Record<string, unknown>).recipient_search_text).toEqual([
+      '12345',
+    ]);
+
+    const nullRec = await run({ recipient_name: null });
+    expect(nullRec.isError).toBeFalsy();
+    expect(searchSent().filters).not.toHaveProperty('recipient_search_text');
+
+    mockSearchAwards.mockClear();
+
+    for (const [label, badInput, expectedMsg] of [
+      ['number array', { keyword: [123] }, 'expected string, received array'],
+      ['mixed array', { keyword: ['a', 123] }, 'expected string, received array'],
+      ['object', { keyword: {} }, 'expected string, received object'],
+      ['boolean', { keyword: true }, 'expected string, received boolean'],
+      ['float', { keyword: 12.5 }, 'expected string, received number'],
+    ] as const) {
+      const bad = await run(badInput);
+      expect(bad.isError, label).toBe(true);
+      expect(bad.structuredContent, label).toMatchObject({
+        error: { code: -32602, data: { reason: 'invalid_arguments' } },
+      });
+      expect(contentText(bad), label).toContain(expectedMsg);
+    }
+    expect(mockSearchAwards).not.toHaveBeenCalled();
+
+    const schema = await advertisedInputSchema(searchAwardsTool);
+    const props = schema.properties as Record<string, Record<string, unknown>>;
+    expect(props.keyword).toEqual({
+      description: searchAwardsTool.input.shape.keyword.description,
+      type: 'string',
+    });
+    expect(props).not.toHaveProperty('keywords');
+    expect(props).not.toHaveProperty('recipient');
+    expect(props).not.toHaveProperty('award_type');
+    expect(schema.additionalProperties).toBe(false);
+  });
+
+  describe('recipient and keywords aliases and keyword string-array unwrapping (#158)', () => {
+    it.each([
+      ['recipient', { recipient: 'Lockheed Martin' }],
+      ['Recipient (case variant)', { Recipient: 'Lockheed Martin' }],
+    ])(
+      'resolves %s to recipient_name matching canonical output on both surfaces',
+      async (_label, args) => {
+        const canonical = await run({ recipient_name: 'Lockheed Martin' });
+        const aliased = await run(args);
+
+        expect(aliased.isError).toBeFalsy();
+        expect((searchSent().filters as Record<string, unknown>).recipient_search_text).toEqual([
+          'Lockheed Martin',
+        ]);
+        expect(aliased.structuredContent).toEqual(canonical.structuredContent);
+        expect(aliased.structuredContent).toMatchObject({
+          applied_recipient_name: 'Lockheed Martin',
+        });
+        expect(contentText(aliased)).toBe(contentText(canonical));
+      },
+    );
+
+    it('preserves blank, null, and integer_as_string through the recipient alias', async () => {
+      const intRec = await run({ recipient: 12345 });
+      expect(intRec.isError).toBeFalsy();
+      expect((searchSent().filters as Record<string, unknown>).recipient_search_text).toEqual([
+        '12345',
+      ]);
+
+      const blankRec = await run({ recipient: '   ' });
+      expect(blankRec.isError).toBeFalsy();
+      expect(searchSent().filters).not.toHaveProperty('recipient_search_text');
+      expect(blankRec.structuredContent).not.toHaveProperty('applied_recipient_name');
+
+      const nullRec = await run({ recipient: null });
+      expect(nullRec.isError).toBeFalsy();
+      expect(searchSent().filters).not.toHaveProperty('recipient_search_text');
+    });
+
+    it.each([
+      ['keywords string', { keywords: 'quantum computing' }],
+      ['Keywords string (case variant)', { Keywords: 'quantum computing' }],
+      ['keywords single-element array', { keywords: ['quantum computing'] }],
+      ['keyword single-element array', { keyword: ['quantum computing'] }],
+      ['keywords array with trailing blank', { keywords: ['quantum computing', '   '] }],
+      ['keywords array with leading empty', { keywords: ['', 'quantum computing'] }],
+    ])('unwraps %s to match canonical keyword on both surfaces', async (_label, args) => {
+      const canonical = await run({ keyword: 'quantum computing' });
+      const aliased = await run(args);
+
+      expect(aliased.isError).toBeFalsy();
+      expect((searchSent().filters as Record<string, unknown>).keywords).toEqual([
+        'quantum computing',
+      ]);
+      expect(aliased.structuredContent).toEqual(canonical.structuredContent);
+      expect(aliased.structuredContent).toMatchObject({
+        applied_keyword: 'quantum computing',
+      });
+      expect(contentText(aliased)).toBe(contentText(canonical));
+    });
+
+    it.each([
+      ['keywords: []', { keywords: [] }],
+      ['keyword: []', { keyword: [] }],
+      ['keywords: [""]', { keywords: [''] }],
+      ['keywords: ["   "]', { keywords: ['   '] }],
+      ['keywords: ["", "   "]', { keywords: ['', '   '] }],
+    ])(
+      'treats %s as unset with no applied_keyword and preserves active filters.keywords',
+      async (_label, args) => {
+        const plain = await run(args);
+        expect(plain.isError).toBeFalsy();
+        expect(searchSent().filters).not.toHaveProperty('keywords');
+        expect(plain.structuredContent).not.toHaveProperty('applied_keyword');
+
+        const withNested = await run({ ...args, filters: { keywords: ['quantum computing'] } });
+        expect(withNested.isError).toBeFalsy();
+        expect((searchSent().filters as Record<string, unknown>).keywords).toEqual([
+          'quantum computing',
+        ]);
+        expect(withNested.structuredContent).toMatchObject({
+          applied_keyword: 'quantum computing',
+        });
+      },
+    );
+
+    it('preserves untrimmed nonblank strings (#147) and invalid_keyword on short unwrapped arrays', async () => {
+      const padded = await run({ keywords: ['ab '] });
+      expect(padded.isError).toBeFalsy();
+      expect((searchSent().filters as Record<string, unknown>).keywords).toEqual(['ab ']);
+      expect(padded.structuredContent).toMatchObject({ applied_keyword: 'ab ' });
+
+      mockSearchAwards.mockClear();
+      const short = await run({ keywords: ['ab'] });
+      expect(short.isError).toBe(true);
+      expect(short.structuredContent).toMatchObject({
+        error: { code: -32007, data: { reason: 'invalid_keyword' } },
+      });
+      expect(mockSearchAwards).not.toHaveBeenCalled();
+
+      // Active nested filters.keywords overrides a short flat keyword, matching scalar behavior.
+      const overridden = await run({
+        keywords: ['ab'],
+        filters: { keywords: ['quantum computing'] },
+      });
+      expect(overridden.isError).toBeFalsy();
+      expect((searchSent().filters as Record<string, unknown>).keywords).toEqual([
+        'quantum computing',
+      ]);
+    });
+
+    it.each([
+      ['keywords two entries', { keywords: ['quantum computing', 'hypersonic'] }],
+      ['keyword two entries', { keyword: ['quantum computing', 'hypersonic'] }],
+      [
+        'keywords two nonblank with blank between',
+        { keywords: ['quantum computing', '   ', 'hypersonic'] },
+      ],
+      [
+        'keywords two entries even beside filters.keywords',
+        { keywords: ['a', 'b'], filters: { keywords: ['quantum computing'] } },
+      ],
+      [
+        'keywords JSON-encoded two-entry array string',
+        { keywords: '["quantum computing", "hypersonic"]' },
+      ],
+      [
+        'keyword JSON-encoded two-entry array string with padding',
+        { keyword: ' ["quantum computing", "   ", "hypersonic"] ' },
+      ],
+    ])(
+      'rejects %s with -32602 pointing to filters.keywords and zero service calls',
+      async (_label, args) => {
+        mockSearchAwards.mockClear();
+        const result = await run(args);
+
+        expect(result.isError).toBe(true);
+        expect(mockSearchAwards).not.toHaveBeenCalled();
+        expect(result.structuredContent).toMatchObject({
+          error: {
+            code: -32602,
+            data: {
+              reason: 'invalid_arguments',
+              recovery: {
+                hint: expect.stringContaining('filters.keywords'),
+              },
+            },
+          },
+        });
+        expect(contentText(result)).toContain(
+          'Top-level keyword accepts a single term; pass multiple keywords in filters.keywords.',
+        );
+      },
+    );
+
+    it('unwraps 1-entry and blank JSON-encoded string arrays on keywords while preserving literal bracketed strings', async () => {
+      const single = await run({ keywords: ' ["  quantum computing  "] ' });
+      expect(single.isError).toBeFalsy();
+      expect((searchSent().filters as Record<string, unknown>).keywords).toEqual([
+        '  quantum computing  ',
+      ]);
+      expect(single.structuredContent).toMatchObject({
+        applied_keyword: '  quantum computing  ',
+      });
+
+      const oneNonblank = await run({ keywords: '["   ", "satellite", ""]' });
+      expect(oneNonblank.isError).toBeFalsy();
+      expect((searchSent().filters as Record<string, unknown>).keywords).toEqual(['satellite']);
+
+      const empty = await run({ keywords: '[]' });
+      expect(empty.isError).toBeFalsy();
+      expect(searchSent().filters as Record<string, unknown>).not.toHaveProperty('keywords');
+
+      const allBlank = await run({ keywords: '["   ", ""]' });
+      expect(allBlank.isError).toBeFalsy();
+      expect(searchSent().filters as Record<string, unknown>).not.toHaveProperty('keywords');
+
+      // Literal bracketed non-JSON-string-array queries remain untouched strings.
+      for (const literal of ['[DRAFT] contract', '[satellite]', '[1, 2]']) {
+        const res = await run({ keyword: literal });
+        expect(res.isError).toBeFalsy();
+        expect((searchSent().filters as Record<string, unknown>).keywords).toEqual([literal]);
+      }
+    });
+
+    it.each([
+      ['keywords: [123]', { keywords: [123] }],
+      ['keyword: [123]', { keyword: [123] }],
+      ['keywords: ["a", 123]', { keywords: ['a', 123] }],
+      ['keyword: ["a", "b", 123]', { keyword: ['a', 'b', 123] }],
+    ])(
+      'rejects non-string array %s with expected string, received array (not multi-keyword message)',
+      async (_label, args) => {
+        mockSearchAwards.mockClear();
+        const result = await run(args);
+
+        expect(result.isError).toBe(true);
+        expect(mockSearchAwards).not.toHaveBeenCalled();
+        expect(result.structuredContent).toMatchObject({
+          error: { code: -32602, data: { reason: 'invalid_arguments' } },
+        });
+        expect(contentText(result)).toContain('expected string, received array');
+        expect(contentText(result)).not.toContain('filters.keywords');
+      },
+    );
+
+    it.each([
+      [
+        { recipient: 'A', recipient_name: 'B' },
+        'recipient is an alias of recipient_name; send one of them, not both.',
+      ],
+      [
+        { keywords: 'x', keyword: 'y' },
+        'keywords is an alias of keyword; send one of them, not both.',
+      ],
+      [
+        { keywords: ['x'], keyword: 'y' },
+        'keywords is an alias of keyword; send one of them, not both.',
+      ],
+    ])('rejects alias conflict %j with zero service calls', async (args, expectedHint) => {
+      mockSearchAwards.mockClear();
+      const result = await run(args);
+
+      expect(result.isError).toBe(true);
+      expect(mockSearchAwards).not.toHaveBeenCalled();
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: -32602,
+          data: {
+            reason: 'invalid_arguments',
+            recovery: { hint: expect.stringContaining(expectedHint) },
+          },
+        },
+      });
+      expect(contentText(result)).toContain(expectedHint);
+    });
+
+    it('composes recipient and keywords aliases with award_type (#156) and nested filters precedence', async () => {
+      const combined = await run({
+        recipient: 'Lockheed Martin',
+        award_type: 'grants',
+        keywords: ['quantum computing'],
+      });
+      expect(combined.isError).toBeFalsy();
+      expect(searchSent().filters).toEqual({
+        award_type_codes: ['02', '03', '04', '05', 'F001', 'F002'],
+        keywords: ['quantum computing'],
+        recipient_search_text: ['Lockheed Martin'],
+      });
+      expect(combined.structuredContent).toMatchObject({
+        applied_award_type_codes: '02, 03, 04, 05, F001, F002',
+        applied_keyword: 'quantum computing',
+        applied_recipient_name: 'Lockheed Martin',
+      });
+      const text = contentText(combined);
+      expect(text).toContain('02, 03, 04, 05, F001, F002');
+      expect(text).toContain('quantum computing');
+      expect(text).toContain('Lockheed Martin');
+
+      // Nested filters.recipient_name wins over flat recipient alias while flat keywords still applies.
+      const nestedWins = await run({
+        recipient: 'Lockheed Martin',
+        keywords: ['quantum computing'],
+        filters: { recipient_name: 'Boeing' },
+      });
+      expect(nestedWins.isError).toBeFalsy();
+      expect(searchSent().filters).toEqual({
+        award_type_codes: ['A', 'B', 'C', 'D'],
+        keywords: ['quantum computing'],
+        recipient_search_text: ['Boeing'],
+      });
+      expect(nestedWins.structuredContent).toMatchObject({
+        applied_keyword: 'quantum computing',
+        applied_recipient_name: 'Boeing',
+      });
+
+      // Blank nested fields fall back to flat aliases.
+      const fallback = await run({
+        recipient: 'Lockheed Martin',
+        keywords: ['ab '],
+        filters: { recipient_name: '   ', keywords: ['   '] },
+      });
+      expect(fallback.isError).toBeFalsy();
+      expect(searchSent().filters).toEqual({
+        award_type_codes: ['A', 'B', 'C', 'D'],
+        keywords: ['ab '],
+        recipient_search_text: ['Lockheed Martin'],
+      });
+    });
+
+    it('keeps tools/list inputSchema byte-identical with no alias keys advertised', async () => {
+      const { inputAliases, input, ...rest } = searchAwardsTool;
+      expect(inputAliases).toEqual({
+        award_type: 'award_type_codes',
+        keywords: 'keyword',
+        recipient: 'recipient_name',
+      });
+
+      const baselineInput = z.object({
+        ...input.shape,
+        keyword: z.string().optional().describe(input.shape.keyword.description!),
+      });
+      const actual = await advertisedInputSchema(searchAwardsTool);
+      const baseline = await advertisedInputSchema(
+        tool(searchAwardsTool.name, { ...rest, input: baselineInput }),
+      );
+
+      expect(JSON.stringify(actual)).toBe(JSON.stringify(baseline));
+      const props = actual.properties as Record<string, Record<string, unknown>>;
+      expect(props).not.toHaveProperty('award_type');
+      expect(props).not.toHaveProperty('keywords');
+      expect(props).not.toHaveProperty('recipient');
+    });
   });
 });

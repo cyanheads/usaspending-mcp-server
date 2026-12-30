@@ -17,10 +17,12 @@ import {
   analyticsTypeMismatch,
   applyContractFilters,
   applyLocationFilters,
+  awardTypeCodesField,
   buildFilters,
   CODE_FILTER_FIELDS,
   CONTRACT_FILTER_FIELDS,
   contractFilterEcho,
+  defaultAwardTypeCodesField,
   describeContractFilters,
   describeLocationFilters,
   LOCATION_FILTER_FIELDS,
@@ -72,6 +74,7 @@ describe('effective filter validation', () => {
         const run = () => {
           normalizeEffectiveFilters({ naics_codes: [value], recipient_id: value });
           normalizeAwardTypeCodes([value]);
+          awardTypeCodesField('test').safeParse(value);
           CODE_FILTER_FIELDS.def_codes.safeParse([value]);
           normalizeCodeFilters({ def_codes: [value] });
           for (const field of Object.values(CONTRACT_FILTER_FIELDS)) field.safeParse([value]);
@@ -783,6 +786,139 @@ describe('award_type_codes normalization in buildFilters and analyticsTypeMismat
     expect(
       analyticsTypeMismatch({ psc_codes: ['Y1NE'] }, ['', '   '], 'filters.award_type_codes'),
     ).toBeUndefined();
+  });
+
+  it.each([
+    ['contracts', ['A', 'B', 'C', 'D']],
+    ['contract', ['A', 'B', 'C', 'D']],
+    ['Contracts', ['A', 'B', 'C', 'D']],
+    ['idvs', ['IDV_A', 'IDV_B', 'IDV_B_A', 'IDV_B_B', 'IDV_B_C', 'IDV_C', 'IDV_D', 'IDV_E']],
+    ['idv', ['IDV_A', 'IDV_B', 'IDV_B_A', 'IDV_B_B', 'IDV_B_C', 'IDV_C', 'IDV_D', 'IDV_E']],
+    ['IDVs', ['IDV_A', 'IDV_B', 'IDV_B_A', 'IDV_B_B', 'IDV_B_C', 'IDV_C', 'IDV_D', 'IDV_E']],
+    ['grants', ['02', '03', '04', '05', 'F001', 'F002']],
+    ['grant', ['02', '03', '04', '05', 'F001', 'F002']],
+    ['GRANTS', ['02', '03', '04', '05', 'F001', 'F002']],
+    ['direct_payments', ['06', '10', 'F006', 'F007']],
+    ['direct_payment', ['06', '10', 'F006', 'F007']],
+    ['direct-payments', ['06', '10', 'F006', 'F007']],
+    ['direct-payment', ['06', '10', 'F006', 'F007']],
+    ['direct payments', ['06', '10', 'F006', 'F007']],
+    ['Direct Payment', ['06', '10', 'F006', 'F007']],
+    ['loans', ['07', '08', 'F003', 'F004']],
+    ['loan', ['07', '08', 'F003', 'F004']],
+    ['LOANS', ['07', '08', 'F003', 'F004']],
+    ['other', ['09', '11', '-1', 'F005', 'F008', 'F009', 'F010']],
+    ['other_assistance', ['09', '11', '-1', 'F005', 'F008', 'F009', 'F010']],
+    ['other assistance', ['09', '11', '-1', 'F005', 'F008', 'F009', 'F010']],
+    ['other-assistance', ['09', '11', '-1', 'F005', 'F008', 'F009', 'F010']],
+    ['other_financial_assistance', ['09', '11', '-1', 'F005', 'F008', 'F009', 'F010']],
+    ['other financial assistance', ['09', '11', '-1', 'F005', 'F008', 'F009', 'F010']],
+    ['Other-Financial Assistance', ['09', '11', '-1', 'F005', 'F008', 'F009', 'F010']],
+  ])('expands group name %j in normalizeAwardTypeCodes (#156)', (input, expected) => {
+    expect(normalizeAwardTypeCodes([input])).toEqual(expected);
+    expect(normalizeAwardTypeCodes([`  ${input}  `])).toEqual(expected);
+  });
+
+  it('deduplicates codes and mixed group names in first-seen order and ignores prototype keys (#156)', () => {
+    expect(normalizeAwardTypeCodes(['grants', '02'])).toEqual([
+      '02',
+      '03',
+      '04',
+      '05',
+      'F001',
+      'F002',
+    ]);
+    expect(normalizeAwardTypeCodes(['05', 'grants', '02'])).toEqual([
+      '05',
+      '02',
+      '03',
+      '04',
+      'F001',
+      'F002',
+    ]);
+    expect(normalizeAwardTypeCodes(['a', 'A', ' a ', 'contracts', 'b'])).toEqual([
+      'A',
+      'B',
+      'C',
+      'D',
+    ]);
+    expect(normalizeAwardTypeCodes(['loans', 'contract'])).toEqual([
+      '07',
+      '08',
+      'F003',
+      'F004',
+      'A',
+      'B',
+      'C',
+      'D',
+    ]);
+    expect(
+      normalizeAwardTypeCodes(['constructor', '__proto__', 'toString', 'constructor']),
+    ).toEqual(['CONSTRUCTOR', '__PROTO__', 'TOSTRING']);
+  });
+
+  it('applies analyticsTypeMismatch after group-name expansion (#156)', () => {
+    expect(
+      analyticsTypeMismatch(
+        { assistance_listings: ['15.507'] },
+        ['contracts'],
+        'filters.award_type_codes',
+      ),
+    ).toMatchObject({
+      filter: 'assistance_listings',
+      message: expect.stringContaining('[A, B, C, D]'),
+    });
+    expect(
+      analyticsTypeMismatch({ psc_codes: ['Y1NE'] }, ['grants'], 'filters.award_type_codes'),
+    ).toMatchObject({
+      filter: 'psc_codes',
+      message: expect.stringContaining('[02, 03, 04, 05, F001, F002]'),
+    });
+    expect(
+      analyticsTypeMismatch({}, ['loans'], 'filters.award_type_codes', {
+        set_aside_type_codes: ['SBA'],
+      }),
+    ).toMatchObject({
+      filter: 'contract_filters',
+      message: expect.stringContaining('[07, 08, F003, F004]'),
+    });
+    expect(
+      analyticsTypeMismatch({}, ['contracts', 'grants'], 'filters.award_type_codes', {
+        set_aside_type_codes: ['SBA'],
+      }),
+    ).toBeUndefined();
+  });
+
+  it('tables shared awardTypeCodesField and defaultAwardTypeCodesField preprocessing (#156)', () => {
+    const optionalField = awardTypeCodesField('Optional award types');
+    const defaultField = defaultAwardTypeCodesField('Defaulting award types');
+
+    // Blank strings map to undefined (optional → undefined; defaulting → contracts).
+    for (const blank of ['', '   ', '\t\n']) {
+      expect(optionalField.parse(blank)).toBeUndefined();
+      expect(defaultField.parse(blank)).toEqual(['A', 'B', 'C', 'D']);
+    }
+
+    // Comma-separated strings and lone tokens split on ','.
+    expect(optionalField.parse('02,03,04,05')).toEqual(['02', '03', '04', '05']);
+    expect(defaultField.parse('grants')).toEqual(['grants']);
+    expect(optionalField.parse(' 02 , , 03 , ')).toEqual([' 02 ', ' ', ' 03 ', ' ']);
+
+    // Strings whose trimmed form opens '[' or '{' pass through untouched (fail raw schema; JSON repair runs in contract).
+    for (const jsonLike of ['["02","03"]', ' [ "02", "03" ] ', '[02,03]', '{"a":1}', ' {"a":1}']) {
+      expect(optionalField.safeParse(jsonLike).success, jsonLike).toBe(false);
+      expect(defaultField.safeParse(jsonLike).success, jsonLike).toBe(false);
+    }
+
+    // Empty arrays: allowed on optional, rejected on defaulting (min(1)).
+    expect(optionalField.parse([])).toEqual([]);
+    expect(defaultField.safeParse([]).success).toBe(false);
+
+    // Wrong non-string types fail both schemas.
+    for (const bad of [123, {}, true, null]) {
+      expect(optionalField.safeParse(bad).success, String(bad)).toBe(false);
+      expect(defaultField.safeParse(bad).success, String(bad)).toBe(false);
+    }
   });
 });
 

@@ -640,4 +640,50 @@ describe('cross-prime award search', () => {
     });
     expect(http.calls).toHaveLength(0);
   });
+
+  it('expands group names and comma lists in subaward mode and keeps class rules over mixed_award_type_groups (#156, #157)', async () => {
+    answer(search, { results: [primary], page_metadata: { page: 1, hasNext: true } });
+    answer(count, { results: { subcontracts: 120, subgrants: 45 } });
+    const proc = await run({ subawards: true, limit: 1, award_type_codes: 'contracts, idvs' });
+    expect(proc.isError).toBeFalsy();
+    expect(await requestBody(search)).toMatchObject({
+      filters: {
+        award_type_codes: [
+          'A',
+          'B',
+          'C',
+          'D',
+          'IDV_A',
+          'IDV_B',
+          'IDV_B_A',
+          'IDV_B_B',
+          'IDV_B_C',
+          'IDV_C',
+          'IDV_D',
+          'IDV_E',
+        ],
+      },
+    });
+    expect(outputOf(proc).page_metadata.total).toBe(120);
+
+    http.reset();
+    answer(search, { results: [primary], page_metadata: { page: 1, hasNext: true } });
+    answer(count, { results: { subcontracts: 120, subgrants: 45 } });
+    const asst = await run({ subawards: true, limit: 1, award_type: 'grants, loans' });
+    expect(asst.isError).toBeFalsy();
+    expect(await requestBody(search)).toMatchObject({
+      filters: {
+        award_type_codes: ['02', '03', '04', '05', 'F001', 'F002', '07', '08', 'F003', 'F004'],
+      },
+    });
+    expect(outputOf(asst).page_metadata.total).toBe(45);
+
+    http.reset();
+    const crossClass = await run({ subawards: true, award_type: 'contracts, grants' });
+    expect(crossClass.isError).toBe(true);
+    expect(crossClass.structuredContent).toMatchObject({
+      error: { data: { reason: 'subaward_type_class_mismatch' } },
+    });
+    expect(http.calls).toHaveLength(0);
+  });
 });

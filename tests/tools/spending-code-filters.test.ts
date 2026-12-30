@@ -15,6 +15,7 @@ import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
 import { createFetchMock, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { disasterSpendingTool } from '@/mcp-server/tools/definitions/disaster-spending.tool.js';
 import { searchAwardsTool } from '@/mcp-server/tools/definitions/search-awards.tool.js';
 import { spendingByCategoryTool } from '@/mcp-server/tools/definitions/spending-by-category.tool.js';
 import { spendingByGeographyTool } from '@/mcp-server/tools/definitions/spending-by-geography.tool.js';
@@ -435,7 +436,7 @@ describe('Analytics tools send, echo, and name the code filters (#77)', () => {
       { ...tool, field: 'psc_codes', value: 'Y1-N' },
       { ...tool, field: 'psc_codes', value: '' },
       { ...tool, field: 'def_codes', value: 'ABCD' },
-      { ...tool, field: 'def_codes', value: 'L ' },
+      { ...tool, field: 'def_codes', value: 'L M' },
     ]),
   )(
     '$name: rejects $field "$value" at argument validation, before any request',
@@ -448,6 +449,19 @@ describe('Analytics tools send, echo, and name the code filters (#77)', () => {
       });
       expect(textOf(result)).toContain(`filters.${field}.0`);
       expect(http.calls).toHaveLength(0);
+    },
+  );
+
+  it.each(ANALYTICS)(
+    '$name: trims surrounding whitespace on def_codes via framework padded_string repair',
+    async ({ endpoint, row, run }: AnalyticsCase) => {
+      answer(endpoint, row);
+      const result = await run({ filters: { def_codes: [' l '] } });
+
+      expect(result.isError).toBeFalsy();
+      expect((await sentFilters()).def_codes).toEqual(['L']);
+      expect(result.structuredContent).toMatchObject({ applied_def_codes: 'L' });
+      expect(textOf(result)).toContain('L');
     },
   );
 
@@ -1021,17 +1035,92 @@ describe('award_type_codes descriptions name every award type code under its gro
   /** USAspending's award type partition, F-codes and -1 included, spelled out rather than read from the source. */
   const GROUPED =
     'A/B/C/D (contracts), IDV_A/IDV_B/IDV_B_A/IDV_B_B/IDV_B_C/IDV_C/IDV_D/IDV_E (IDVs), 02/03/04/05/F001/F002 (grants), 06/10/F006/F007 (direct payments), 07/08/F003/F004 (loans), 09/11/-1/F005/F008/F009/F010 (other assistance)';
+  const GROUP_NAMES = ['contracts', 'idvs', 'grants', 'direct_payments', 'loans', 'other'];
   const SITES = [
     { name: 'usaspending_search_awards', node: () => inputSchema(searchAwardsTool).properties! },
     ...ANALYTICS.map(({ name, tool }) => ({
       name,
       node: () => inputSchema(tool).properties!.filters!.properties!,
     })),
+    {
+      name: 'usaspending_disaster_spending',
+      node: () => inputSchema(disasterSpendingTool).properties!.filters!.properties!,
+    },
   ];
 
-  it.each(SITES)('$name', ({ node }) => {
-    expect(node().award_type_codes?.description).toContain(GROUPED);
-  });
+  it.each(SITES)(
+    '$name advertises array of strings and names all codes and groups (#156)',
+    ({ node }) => {
+      const field = node().award_type_codes!;
+      expect(field).toMatchObject({ type: 'array', items: { type: 'string' } });
+      expect(field.description).toContain(GROUPED);
+      for (const group of GROUP_NAMES) expect(field.description).toContain(group);
+    },
+  );
+});
+
+describe('Analytics tools accept group names, comma lists, deduplication, and blank strings for award_type_codes (#156)', () => {
+  it.each(ANALYTICS)(
+    '$name: expands comma-separated group names, deduplicates, and echoes applied_award_type_codes on both surfaces',
+    async ({ endpoint, row, run }: AnalyticsCase) => {
+      answer(endpoint, row);
+      const result = await run({ filters: { award_type_codes: 'grants, 02, loans' } });
+
+      expect(result.isError).toBeFalsy();
+      const expected = ['02', '03', '04', '05', 'F001', 'F002', '07', '08', 'F003', 'F004'];
+      expect((await sentFilters()).award_type_codes).toEqual(expected);
+      const joined = expected.join(', ');
+      expect(result.structuredContent).toMatchObject({ applied_award_type_codes: joined });
+      expect(textOf(result)).toContain(`**applied_award_type_codes:** \`${joined}\``);
+    },
+  );
+
+  it.each(ANALYTICS)(
+    '$name: treats blank string award_type_codes as unset',
+    async ({ name, endpoint, row, run }: AnalyticsCase) => {
+      answer(endpoint, row);
+      const result = await run({ filters: { award_type_codes: '   ' } });
+
+      expect(result.isError).toBeFalsy();
+      const sent = await sentFilters();
+      if (name === 'usaspending_spending_over_time') {
+        expect(sent.award_type_codes).toEqual(['A', 'B', 'C', 'D']);
+        expect(result.structuredContent).toMatchObject({ applied_award_type_default: 'contracts' });
+      } else if (name === 'usaspending_spending_by_geography') {
+        expect(Array.isArray(sent.award_type_codes)).toBe(true);
+        expect((sent.award_type_codes as string[]).length).toBe(33);
+      } else {
+        expect(sent).not.toHaveProperty('award_type_codes');
+      }
+    },
+  );
+
+  it.each(ANALYTICS)(
+    '$name: runs type-mismatch checks after expanding group names (#156)',
+    async ({ run }: AnalyticsCase) => {
+      const listing = await run({
+        filters: { award_type_codes: 'contracts', assistance_listings: ['15.507'] },
+      });
+      expect(listing.structuredContent).toMatchObject({
+        error: { data: { reason: 'assistance_listings_type_mismatch' } },
+      });
+
+      const psc = await run({
+        filters: { award_type_codes: 'grants', psc_codes: ['Y1NE'] },
+      });
+      expect(psc.structuredContent).toMatchObject({
+        error: { data: { reason: 'psc_codes_type_mismatch' } },
+      });
+
+      const contract = await run({
+        filters: { award_type_codes: 'loans', set_aside_type_codes: ['SBA'] },
+      });
+      expect(contract.structuredContent).toMatchObject({
+        error: { data: { reason: 'contract_filters_type_mismatch' } },
+      });
+      expect(http.calls).toHaveLength(0);
+    },
+  );
 });
 
 describe('recipient_types descriptions disclose subaward mode only on tools that accept subawards (#145)', () => {

@@ -16,6 +16,7 @@ import { createFetchMock, runToolContract } from '@cyanheads/mcp-ts-core/testing
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { searchAwardsTool } from '@/mcp-server/tools/definitions/search-awards.tool.js';
 import { initUSASpendingService } from '@/services/usaspending/usaspending-service.js';
+import { advertisedProperty } from '../helpers/clamp-mode.js';
 
 const BASE = 'https://api.usaspending.gov/api/v2/';
 const ENDPOINT = `${BASE}search/spending_by_award/`;
@@ -258,30 +259,18 @@ describe('usaspending_search_awards — award-type-aware sort (#60)', () => {
     expect(http.calls).toHaveLength(0);
   });
 
-  it('skips the check for codes spanning groups and lets the upstream 422 stand', async () => {
-    // The live body for a mixed-group request.
-    http.route({
-      method: 'POST',
-      match: ENDPOINT,
-      respond: Response.json(
-        {
-          message: "'award_type_codes' must only contain types from one group.",
-          award_type_groups: { contracts: { A: 'BPA Call' }, loans: { '07': 'Direct Loan' } },
-        },
-        { status: 422 },
-      ),
-    });
+  it('refuses mixed known groups before the sort check and before any request (#157)', async () => {
     const result = await run({ award_type_codes: ['A', '07'], sort: 'Loan Value' });
 
-    expect(http.calls).toHaveLength(1);
-    expect((await sentBody()).sort).toBe('Loan Value');
+    expect(http.calls).toHaveLength(0);
     expect(result.isError).toBe(true);
     expect(result.structuredContent).toMatchObject({
-      error: { code: -32007, data: { status: 422 } },
+      error: {
+        code: -32007,
+        data: { reason: 'mixed_award_type_groups', retryable: false },
+      },
     });
-    expect(textOf(result)).toContain(
-      "USAspending rejected POST search/spending_by_award/ (HTTP 422): 'award_type_codes' must only contain types from one group.",
-    );
+    expect(textOf(result)).toContain('contracts (A); loans (07)');
     expect(JSON.stringify(result.structuredContent)).not.toContain('unsupported_sort');
   });
 
@@ -314,9 +303,9 @@ describe('usaspending_search_awards — award-type-aware sort (#60)', () => {
     expect(textOf(result)).toContain('is not available for other');
   });
 
-  it('defaults codes spanning groups to Award Amount', async () => {
+  it('defaults lists containing an unrecognized code to Award Amount and lets upstream decide', async () => {
     answer();
-    await run({ award_type_codes: ['02', '06'] });
+    await run({ award_type_codes: ['02', '06', 'UNKNOWN'] });
     expect((await sentBody()).sort).toBe('Award Amount');
   });
 
@@ -892,5 +881,414 @@ describe('usaspending_search_awards — award_type_codes normalization (#149)', 
     expect(unknown.isError).toBeFalsy();
     expect((await sentBody()).filters.award_type_codes).toEqual(['XYZ']);
     expect(callsTo(COUNT_ENDPOINT)).toHaveLength(0);
+  });
+});
+
+describe('usaspending_search_awards — award_type_codes input contract characterization', () => {
+  it('preserves existing framework coercions and rejections on flat and nested award_type_codes', async () => {
+    const validCases: Array<{
+      label: string;
+      input: Record<string, unknown>;
+      expectedCodes: string[];
+    }> = [
+      {
+        label: 'stringified array tight',
+        input: { award_type_codes: '["02","03"]' },
+        expectedCodes: ['02', '03'],
+      },
+      {
+        label: 'stringified array padded',
+        input: { award_type_codes: ' [ "02", "03" ] ' },
+        expectedCodes: ['02', '03'],
+      },
+      {
+        label: 'lone string code',
+        input: { award_type_codes: '02' },
+        expectedCodes: ['02'],
+      },
+      {
+        label: 'empty string defaults flat to contracts',
+        input: { award_type_codes: '' },
+        expectedCodes: ['A', 'B', 'C', 'D'],
+      },
+      {
+        label: 'null defaults flat to contracts',
+        input: { award_type_codes: null },
+        expectedCodes: ['A', 'B', 'C', 'D'],
+      },
+      {
+        label: 'integer item coerced to string',
+        input: { award_type_codes: [123] },
+        expectedCodes: ['123'],
+      },
+      {
+        label: 'nested empty string falls back to flat',
+        input: { award_type_codes: ['07'], filters: { award_type_codes: '' } },
+        expectedCodes: ['07'],
+      },
+      {
+        label: 'nested null falls back to flat',
+        input: { award_type_codes: ['07'], filters: { award_type_codes: null } },
+        expectedCodes: ['07'],
+      },
+      {
+        label: 'nested stringified array',
+        input: { filters: { award_type_codes: '["02","03"]' } },
+        expectedCodes: ['02', '03'],
+      },
+      {
+        label: 'nested lone string',
+        input: { filters: { award_type_codes: '02' } },
+        expectedCodes: ['02'],
+      },
+      {
+        label: 'nested integer item coerced to string',
+        input: { filters: { award_type_codes: [123] } },
+        expectedCodes: ['123'],
+      },
+    ];
+
+    for (const c of validCases) {
+      http.reset();
+      answer();
+      const result = await run(c.input);
+      expect(result.isError, c.label).toBeFalsy();
+      expect((await sentBody()).filters.award_type_codes, c.label).toEqual(c.expectedCodes);
+    }
+
+    const rejectedCases: Array<{ label: string; input: Record<string, unknown> }> = [
+      { label: 'malformed array string', input: { award_type_codes: '[02,03]' } },
+      { label: 'JSON object string', input: { award_type_codes: '{"a":1}' } },
+      { label: 'wrong type number', input: { award_type_codes: 123 } },
+      { label: 'wrong type object', input: { award_type_codes: {} } },
+      { label: 'nested wrong type number', input: { filters: { award_type_codes: 123 } } },
+      { label: 'nested wrong type object', input: { filters: { award_type_codes: {} } } },
+    ];
+
+    for (const c of rejectedCases) {
+      http.reset();
+      const result = await run(c.input);
+      expect(result.isError, c.label).toBe(true);
+      expect(result.structuredContent, c.label).toMatchObject({
+        error: { code: -32602, data: { reason: 'invalid_arguments' } },
+      });
+      expect(http.calls, c.label).toHaveLength(0);
+    }
+  });
+
+  it('forwards lists containing an unrecognized code upstream with Award Amount and zero counts', async () => {
+    for (const codes of [
+      ['A', 'UNKNOWN'],
+      ['A', '02', 'UNKNOWN'],
+    ]) {
+      http.reset();
+      answer();
+      const result = await run({ award_type_codes: codes, keyword: 'bridge' });
+      expect(result.isError).toBeFalsy();
+      const body = await sentBody();
+      expect(body.filters.award_type_codes).toEqual(codes);
+      expect(body.sort).toBe('Award Amount');
+      expect(callsTo(COUNT_ENDPOINT)).toHaveLength(0);
+    }
+  });
+
+  it('advertises flat award_type_codes as an array of strings with minItems 1 and contract default', () => {
+    expect(advertisedProperty(searchAwardsTool.input, 'award_type_codes')).toMatchObject({
+      type: 'array',
+      items: { type: 'string' },
+      minItems: 1,
+      default: ['A', 'B', 'C', 'D'],
+    });
+    const filters = advertisedProperty(searchAwardsTool.input, 'filters') as {
+      properties: Record<string, Record<string, unknown>>;
+    };
+    expect(filters.properties.award_type_codes).toMatchObject({
+      type: 'array',
+      items: { type: 'string' },
+    });
+  });
+});
+
+describe('usaspending_search_awards — award_type alias, group names, and comma lists (#156)', () => {
+  const GRANTS = ['02', '03', '04', '05', 'F001', 'F002'];
+  const LOANS = ['07', '08', 'F003', 'F004'];
+
+  it.each([
+    ['award_type: "grants"', { award_type: 'grants' }, GRANTS],
+    ['awardType: "grants" (camelCase alias)', { awardType: 'grants' }, GRANTS],
+    ['award_type: "02,03"', { award_type: '02,03' }, ['02', '03']],
+    ['award_type: "grants, 02" (deduplicated)', { award_type: 'grants, 02' }, GRANTS],
+    [
+      'award_type_codes: "02,03,04,05"',
+      { award_type_codes: '02,03,04,05' },
+      ['02', '03', '04', '05'],
+    ],
+    ['award_type_codes: "grants"', { award_type_codes: 'grants' }, GRANTS],
+    ['award_type_codes: ["grants", "02"]', { award_type_codes: ['grants', '02'] }, GRANTS],
+    [
+      'comma list with whitespace and trailing commas',
+      { award_type_codes: ' 02 , , 03 , ' },
+      ['02', '03'],
+    ],
+    ['nested comma list', { filters: { award_type_codes: '02, 03' } }, ['02', '03']],
+    [
+      'nested group name over flat award_type',
+      { award_type: 'grants', filters: { award_type_codes: 'loans' } },
+      LOANS,
+    ],
+    [
+      'nested empty array falls back to flat award_type',
+      { award_type: 'grants', filters: { award_type_codes: [] } },
+      GRANTS,
+    ],
+    [
+      'nested whitespace string falls back to flat award_type',
+      { award_type: 'grants', filters: { award_type_codes: '   ' } },
+      GRANTS,
+    ],
+    [
+      'flat whitespace string defaults to contracts',
+      { award_type_codes: '   ' },
+      ['A', 'B', 'C', 'D'],
+    ],
+    [
+      'flat comma-only blanks default to contracts',
+      { award_type_codes: ' , ' },
+      ['A', 'B', 'C', 'D'],
+    ],
+  ])(
+    'accepts %s and echoes applied_award_type_codes on both surfaces',
+    async (_label, input, expected) => {
+      answer();
+      const result = await run(input);
+
+      expect(result.isError).toBeFalsy();
+      expect((await sentBody()).filters.award_type_codes).toEqual(expected);
+      const joined = expected.join(', ');
+      expect(result.structuredContent).toMatchObject({ applied_award_type_codes: joined });
+      expect(textOf(result)).toContain(`**applied_award_type_codes:** \`${joined}\``);
+    },
+  );
+
+  it('rejects alias conflict when both award_type and award_type_codes are supplied', async () => {
+    const result = await run({ award_type: 'grants', award_type_codes: ['A'] });
+
+    expect(result.isError).toBe(true);
+    expect(http.calls).toHaveLength(0);
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: -32602,
+        data: {
+          reason: 'invalid_arguments',
+          recovery: { hint: expect.stringContaining('award_type is an alias of award_type_codes') },
+        },
+      },
+    });
+  });
+
+  it('applies group-name expansion before sort defaults and type-mismatch checks', async () => {
+    answer();
+    const loan = await run({ award_type: 'loans' });
+    expect(loan.isError).toBeFalsy();
+    expect((await sentBody()).sort).toBe('Loan Value');
+
+    http.reset();
+    const idvSort = await run({ award_type: 'idv', sort: 'End Date' });
+    expect(idvSort.structuredContent).toMatchObject({
+      error: { data: { reason: 'unsupported_sort' } },
+    });
+
+    const listing = await run({ award_type: 'contracts', assistance_listings: ['93.866'] });
+    expect(listing.structuredContent).toMatchObject({
+      error: { data: { reason: 'assistance_listings_type_mismatch' } },
+    });
+
+    const psc = await run({ award_type: 'grants', psc_codes: ['Y1NE'] });
+    expect(psc.structuredContent).toMatchObject({
+      error: { data: { reason: 'psc_codes_type_mismatch' } },
+    });
+
+    const contract = await run({ award_type: 'direct payment', set_aside_type_codes: ['SBA'] });
+    expect(contract.structuredContent).toMatchObject({
+      error: { data: { reason: 'contract_filters_type_mismatch' } },
+    });
+    expect(http.calls).toHaveLength(0);
+  });
+});
+
+describe('usaspending_search_awards — mixed_award_type_groups pre-I/O refusal (#157)', () => {
+  const MATCHES_SENTENCE =
+    'A search of one group also reports matches_by_group, the match count in every group, when that count loads in time.';
+  const OVER_TIME_SENTENCE =
+    'usaspending_spending_over_time accepts mixed groups and gives obligation totals across them, not award rows.';
+
+  it.each([
+    [
+      'flat code list',
+      {
+        recipient_name: 'Johns Hopkins University',
+        award_type_codes: ['A', 'B', 'C', 'D', '02', '03', '04', '05'],
+      },
+      'contracts (A, B, C, D); grants (02, 03, 04, 05)',
+    ],
+    [
+      'comma-separated group names',
+      { recipient_name: 'Johns Hopkins University', award_type_codes: 'grants, contracts' },
+      'contracts (A, B, C, D); grants (02, 03, 04, 05, F001, F002)',
+    ],
+    [
+      'award_type alias with loans and idvs ordered by AWARD_TYPE_GROUP_NAMES',
+      { agency_name: 'NASA', award_type: 'loans, idvs' },
+      'idvs (IDV_A, IDV_B, IDV_B_A, IDV_B_B, IDV_B_C, IDV_C, IDV_D, IDV_E); loans (07, 08, F003, F004)',
+    ],
+    [
+      'nested filters.award_type_codes out of canonical group order',
+      { location_filter: { state: 'WA' }, filters: { award_type_codes: ['07', 'A', '08', 'B'] } },
+      'contracts (A, B); loans (07, 08)',
+    ],
+    [
+      'time_period with other + direct_payments',
+      { time_period: { start_date: '2024-01-01', end_date: '' }, award_type_codes: ['-1', '06'] },
+      'direct_payments (06); other (-1)',
+    ],
+    [
+      'funding_agency_name + nested recipient_location',
+      {
+        funding_agency_name: 'DoD',
+        filters: { recipient_location: { city: 'Seattle' }, time_period_start: '2024-01-01' },
+        award_type_codes: 'loans, other',
+      },
+      'loans (07, 08, F003, F004); other (09, 11, -1, F005, F008, F009, F010)',
+    ],
+    [
+      'keyword + def_codes + naics_codes + federal_accounts + recipient_types',
+      {
+        keyword: 'bridge',
+        def_codes: ['L'],
+        naics_codes: ['541512'],
+        federal_accounts: ['014-1125'],
+        recipient_types: ['nonprofit'],
+        award_type_codes: ['A', '02'],
+      },
+      'contracts (A); grants (02)',
+    ],
+  ])(
+    'refuses %s pre-I/O with AWARD_TYPE_GROUP_NAMES split and both conditional sentences',
+    async (_label, input, expectedSplit) => {
+      const result = await run(input);
+
+      expect(result.isError).toBe(true);
+      expect(http.calls).toHaveLength(0);
+      const expectedHint = `Prime award search takes one group per call. Search each separately: ${expectedSplit}. ${MATCHES_SENTENCE} ${OVER_TIME_SENTENCE}`;
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: -32007,
+          data: {
+            reason: 'mixed_award_type_groups',
+            retryable: false,
+            recovery: { hint: expectedHint },
+          },
+        },
+      });
+      const text = textOf(result);
+      expect(text).toContain(expectedSplit);
+      expect(text).toContain(MATCHES_SENTENCE);
+      expect(text).toContain(OVER_TIME_SENTENCE);
+      expect(text).toContain('(reason mixed_award_type_groups · not retryable)');
+    },
+  );
+
+  it('omits matches_by_group sentence when award_type_codes is the only effective filter (including blank agency/location)', async () => {
+    for (const extra of [
+      {},
+      {
+        agency_name: '   ',
+        funding_agency_name: '',
+        location_filter: { state: '' },
+        filters: { recipient_location: { city: '  ' }, award_ids: ['   '] },
+        time_period: { start_date: '', end_date: '' },
+      },
+    ]) {
+      http.reset();
+      const result = await run({ award_type_codes: ['A', '02'], ...extra });
+
+      expect(result.isError).toBe(true);
+      expect(http.calls).toHaveLength(0);
+      const expectedHint = `Prime award search takes one group per call. Search each separately: contracts (A); grants (02). ${OVER_TIME_SENTENCE}`;
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: -32007,
+          data: {
+            reason: 'mixed_award_type_groups',
+            retryable: false,
+            recovery: { hint: expectedHint },
+          },
+        },
+      });
+      const text = textOf(result);
+      expect(text).not.toContain('matches_by_group');
+      expect(text).toContain(OVER_TIME_SENTENCE);
+    }
+  });
+
+  it('keeps matches_by_group sentence and omits spending_over_time sentence when award_ids is active', async () => {
+    for (const extra of [
+      { award_ids: ['FA8621-18-F-6251'] },
+      { recipient_name: 'Acme', filters: { award_ids: ['FA8621-18-F-6251'] } },
+    ]) {
+      http.reset();
+      const result = await run({ award_type_codes: ['A', '02'], ...extra });
+
+      expect(result.isError).toBe(true);
+      expect(http.calls).toHaveLength(0);
+      const expectedHint = `Prime award search takes one group per call. Search each separately: contracts (A); grants (02). ${MATCHES_SENTENCE}`;
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: -32007,
+          data: {
+            reason: 'mixed_award_type_groups',
+            retryable: false,
+            recovery: { hint: expectedHint },
+          },
+        },
+      });
+      const text = textOf(result);
+      expect(text).toContain(MATCHES_SENTENCE);
+      expect(text).not.toContain('usaspending_spending_over_time');
+    }
+  });
+
+  it('enforces precedence: mismatch checks before mixed_award_type_groups, which runs before sort, location, and agency lookup', async () => {
+    const listing = await run({ award_type_codes: ['A', '02'], assistance_listings: ['93.866'] });
+    expect(listing.structuredContent).toMatchObject({
+      error: { data: { reason: 'assistance_listings_type_mismatch' } },
+    });
+
+    const psc = await run({ award_type_codes: ['A', '02'], psc_codes: ['Y1NE'] });
+    expect(psc.structuredContent).toMatchObject({
+      error: { data: { reason: 'psc_codes_type_mismatch' } },
+    });
+
+    const contract = await run({ award_type_codes: ['A', '02'], set_aside_type_codes: ['SBA'] });
+    expect(contract.structuredContent).toMatchObject({
+      error: { data: { reason: 'contract_filters_type_mismatch' } },
+    });
+
+    const sort = await run({ award_type_codes: ['A', '07'], sort: 'Loan Value' });
+    expect(sort.structuredContent).toMatchObject({
+      error: { data: { reason: 'mixed_award_type_groups' } },
+    });
+
+    const loc = await run({ award_type_codes: ['A', '02'], location_filter: { state: 'XX' } });
+    expect(loc.structuredContent).toMatchObject({
+      error: { data: { reason: 'mixed_award_type_groups' } },
+    });
+
+    const agency = await run({ award_type_codes: ['A', '02'], agency_name: 'NASA' });
+    expect(agency.structuredContent).toMatchObject({
+      error: { data: { reason: 'mixed_award_type_groups' } },
+    });
+
+    expect(http.calls).toHaveLength(0);
   });
 });

@@ -1,6 +1,6 @@
 # usaspending-mcp-server - Directory Structure
 
-Generated on: 2026-12-20 19:03:49
+Generated on: 2026-12-30 07:35:16
 
 ```text
 usaspending-mcp-server/
@@ -139,7 +139,6 @@ usaspending-mcp-server/
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   └── tree.ts
 ├── skills/
@@ -202,6 +201,7 @@ usaspending-mcp-server/
 │   │       ├── transactions-contract.json
 │   │       └── transactions-loan.json
 │   ├── helpers/
+│   │   ├── advertised-schema.ts
 │   │   ├── clamp-mode.ts
 │   │   ├── markdown-text.ts
 │   │   └── tool-result.ts

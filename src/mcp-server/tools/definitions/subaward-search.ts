@@ -19,8 +19,8 @@ import {
 /** Bound the extra latency of a best-effort count after the search page is ready. */
 export const SUBAWARD_COUNT_GRACE_MS = 2_000;
 
-/** Requested fields for a subaward search. The provider also includes the prime's generated ID. */
-export const SUBAWARD_FIELDS = [
+/** Requested fields that the provider also accepts for sorting. */
+const SORTABLE_FIELDS = [
   'Sub-Award Amount',
   'Sub-Award ID',
   'Sub-Award Date',
@@ -28,22 +28,29 @@ export const SUBAWARD_FIELDS = [
   'Prime Award ID',
   'Prime Recipient Name',
   'Awarding Agency',
+  'Sub-Award Description',
+  'NAICS',
+  'PSC',
+  'Assistance Listing',
+  'Sub-Recipient Location',
+] as const;
+
+/** The sub-awardee identifiers can be requested independently of the prime's generated ID. */
+const SUBAWARD_FIELDS = [
+  ...SORTABLE_FIELDS,
+  'Sub-Recipient UEI',
+  'sub_award_recipient_id',
 ] as const;
 
 /** Sorts the provider accepts in subaward mode. */
 export const SUBAWARD_SORTS = [
-  ...SUBAWARD_FIELDS,
+  ...SORTABLE_FIELDS,
   'Awarding Sub Agency',
   'prime_award_recipient_id',
-  'Sub-Award Description',
   'subaward_description_sorted',
   'Sub-Award Type',
   'Prime Award Recipient UEI',
-  'NAICS',
-  'PSC',
-  'Assistance Listing',
   'Sub-Award Primary Place of Performance',
-  'Sub-Recipient Location',
 ] as const;
 
 /** Additional fields on rows returned by subaward mode. */
@@ -53,6 +60,30 @@ export const SUBAWARD_ROW_FIELDS = {
     .optional()
     .describe('Subaward number as reported. It can repeat even under one prime.'),
   sub_awardee_name: z.string().optional().describe('Name of the subaward recipient.'),
+  sub_awardee_uei: z
+    .string()
+    .optional()
+    .describe(
+      'Sub-awardee UEI. Try as keyword in usaspending_search_recipients when no profile ID is supplied. Multiple levels or no profile may match.',
+    ),
+  sub_awardee_recipient_id: z
+    .string()
+    .optional()
+    .describe('Sub-awardee profile ID including level suffix for usaspending_get_recipient.'),
+  sub_awardee_location: z
+    .object({
+      city: z.string().optional().describe('Sub-awardee city.'),
+      state: z.string().optional().describe('Sub-awardee state code.'),
+      country: z.string().optional().describe('Sub-awardee country code.'),
+    })
+    .optional()
+    .describe('Reported sub-awardee location.'),
+  naics_code: z.string().optional().describe('NAICS industry code of the prime award.'),
+  psc_code: z.string().optional().describe('Product or service code of the prime award.'),
+  assistance_listing: z
+    .string()
+    .optional()
+    .describe('Reported Assistance Listing number or comma-separated numbers.'),
   amount: z.number().optional().describe('Reported subaward amount in USD.'),
   action_date: z.string().optional().describe('Reported subaward action date (YYYY-MM-DD).'),
   prime_award_id: z.string().optional().describe('Published award number of the associated prime.'),
@@ -71,9 +102,26 @@ type RawSubawardSearchRow = Awaited<
 
 /** Keeps published numbers as strings and does not manufacture IDs or amounts for sparse rows. */
 function normalizeSubawardRow(row: RawSubawardSearchRow) {
+  const location = row['Sub-Recipient Location'];
+  const listing = row['Assistance Listing']?.cfda_number;
   return {
     ...(row['Sub-Award ID'] ? { subaward_id: row['Sub-Award ID'] } : {}),
     ...(row['Sub-Awardee Name'] ? { sub_awardee_name: row['Sub-Awardee Name'] } : {}),
+    ...(row['Sub-Recipient UEI'] ? { sub_awardee_uei: row['Sub-Recipient UEI'] } : {}),
+    ...(row.sub_award_recipient_id ? { sub_awardee_recipient_id: row.sub_award_recipient_id } : {}),
+    ...(row['Sub-Award Description'] ? { description: row['Sub-Award Description'] } : {}),
+    ...(location?.city_name || location?.state_code || location?.location_country_code
+      ? {
+          sub_awardee_location: {
+            ...(location.city_name ? { city: location.city_name } : {}),
+            ...(location.state_code ? { state: location.state_code } : {}),
+            ...(location.location_country_code ? { country: location.location_country_code } : {}),
+          },
+        }
+      : {}),
+    ...(row.NAICS?.code ? { naics_code: row.NAICS.code } : {}),
+    ...(row.PSC?.code ? { psc_code: row.PSC.code } : {}),
+    ...(listing ? { assistance_listing: listing } : {}),
     ...(row['Sub-Award Amount'] != null ? { amount: row['Sub-Award Amount'] } : {}),
     ...(row['Sub-Award Date'] ? { action_date: row['Sub-Award Date'] } : {}),
     ...(row['Prime Award ID'] ? { prime_award_id: row['Prime Award ID'] } : {}),
@@ -187,6 +235,22 @@ export function formatSubawardRow(row: SubawardSearchFields): string[] {
   if (row.subaward_id) lines.push(`**Subaward ID:** ${escapeMarkdownInline(row.subaward_id)}`);
   if (row.sub_awardee_name)
     lines.push(`**Sub-awardee:** ${escapeMarkdownInline(row.sub_awardee_name)}`);
+  if (row.sub_awardee_uei)
+    lines.push(`**Sub-awardee UEI:** ${escapeMarkdownInline(row.sub_awardee_uei)}`);
+  if (row.sub_awardee_recipient_id)
+    lines.push(
+      `**Sub-awardee recipient ID:** ${escapeMarkdownInline(row.sub_awardee_recipient_id)}`,
+    );
+  if (row.sub_awardee_location) {
+    const { city, state, country } = row.sub_awardee_location;
+    lines.push(
+      `**Sub-awardee location:** ${escapeMarkdownInline([city, state, country].filter(Boolean).join(', '))}`,
+    );
+  }
+  if (row.naics_code) lines.push(`**Prime NAICS:** ${escapeMarkdownInline(row.naics_code)}`);
+  if (row.psc_code) lines.push(`**Prime PSC:** ${escapeMarkdownInline(row.psc_code)}`);
+  if (row.assistance_listing)
+    lines.push(`**Assistance listing:** ${escapeMarkdownInline(row.assistance_listing)}`);
   if (row.amount !== undefined) lines.push(`**Subaward amount:** ${formatCurrency(row.amount)}`);
   if (row.action_date) lines.push(`**Action date:** ${escapeMarkdownInline(row.action_date)}`);
   if (row.prime_award_id)

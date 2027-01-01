@@ -149,6 +149,171 @@ const analytics = [
   { definition: spendingOverTimeTool, args: { group: 'fiscal_year' } },
 ] as const;
 
+it('resolves amount and date precedence per field across prime search and both counts', async () => {
+  const result = await runToolContract(searchAwardsTool, {
+    award_amount_min: 50,
+    award_amount_max: 0,
+    time_period: { start_date: '2025-10-1', end_date: '', date_type: 'last_modified_date' },
+    filters: { award_amount_min: -2, time_period_end: '2026-09-30', date_type: 'new_awards_only' },
+  });
+  expect(result.structuredContent).toMatchObject({
+    applied_date_type: 'new_awards_only',
+    applied_award_amount_min: -2,
+    applied_award_amount_max: 0,
+    notice: expect.stringContaining('award_amount_max=0'),
+  });
+  expect(http.calls).toHaveLength(3);
+  for (const call of http.calls)
+    expect(await call.request.json()).toMatchObject({
+      filters: {
+        award_amounts: [{ lower_bound: -2, upper_bound: 0 }],
+        time_period: [
+          { start_date: '2025-10-01', end_date: '2026-09-30', date_type: 'new_awards_only' },
+        ],
+      },
+    });
+  for (const s of ['new_awards_only', 'award_amount_min=-2', 'award_amount_max=0'])
+    expect(renderedText(result)).toContain(s);
+});
+
+it.each(analytics)(
+  '$definition.name retains decimal bounds on empty results',
+  async ({ definition, args }) => {
+    const result = await runToolContract(definition, {
+      ...args,
+      filters: { award_amount_min: -2.5, award_amount_max: 0 },
+    });
+    expect(result.structuredContent).toMatchObject({
+      applied_award_amount_min: -2.5,
+      applied_award_amount_max: 0,
+      notice: expect.stringContaining('award_amount_min=-2.5'),
+    });
+    expect(renderedText(result)).toContain('award_amount_max=0');
+    expect(await http.calls[0]?.request.clone().json()).toMatchObject({
+      filters: { award_amounts: [{ lower_bound: -2.5, upper_bound: 0 }] },
+    });
+  },
+);
+
+it('uses a zero maximum alone instead of the geographic default', async () => {
+  const result = await runToolContract(spendingByGeographyTool, {
+    scope: 'place_of_performance',
+    geo_layer: 'state',
+    filters: { award_amount_max: 0 },
+  });
+  expect(result.structuredContent).toHaveProperty('applied_award_amount_max', 0);
+  expect(result.structuredContent).not.toHaveProperty('applied_award_type_default');
+  expect(await http.calls[0]?.request.clone().json()).toMatchObject({
+    filters: { award_amounts: [{ upper_bound: 0 }] },
+  });
+  expect(await http.calls[0]?.request.clone().json()).not.toHaveProperty(
+    'filters.award_type_codes',
+  );
+});
+
+it.each([...analytics, { definition: searchAwardsTool, args: {} }])(
+  '$definition.name rejects inverted bounds before agency resolution',
+  async ({ definition, args }) => {
+    const result = await runToolContract(definition, {
+      ...args,
+      filters: { agency_name: 'NASA', award_amount_min: 0, award_amount_max: -1 },
+    });
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        data: {
+          reason: 'award_amount_range_inverted',
+          recovery: { hint: expect.stringContaining('award_amount_min') },
+        },
+      },
+    });
+    expect(renderedText(result)).toContain('award_amount_range_inverted');
+    expect(http.calls).toHaveLength(0);
+  },
+);
+
+it.each([...analytics.slice(1), { definition: searchAwardsTool, args: {} }])(
+  '$definition.name rejects new-only subawards before lookup',
+  async ({ definition, args }) => {
+    const result = await runToolContract(definition, {
+      ...args,
+      subawards: true,
+      filters: {
+        agency_name: 'NASA',
+        time_period_start: '2024-01-01',
+        date_type: 'new_awards_only',
+      },
+    });
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        data: {
+          reason: 'subaward_date_type_unsupported',
+          recovery: { hint: expect.stringContaining('action_date') },
+        },
+      },
+    });
+    expect(renderedText(result)).toContain('subaward_date_type_unsupported');
+    expect(http.calls).toHaveLength(0);
+  },
+);
+
+it.each([false, true])('rejects fractions in award search (subawards=%s)', async (subawards) => {
+  const result = await runToolContract(searchAwardsTool, { subawards, award_amount_min: 0.01 });
+  expect(result.structuredContent).toMatchObject({ error: { code: -32602 } });
+  expect(http.calls).toHaveLength(0);
+});
+
+it('preserves an explicit zero band and an award modification date on every count', async () => {
+  const result = await runToolContract(searchAwardsTool, {
+    time_period: {
+      start_date: '2025-10-1',
+      end_date: '2026-9-30',
+      date_type: 'last_modified_date',
+    },
+    award_amount_min: 0,
+    award_amount_max: 42,
+    filters: { award_amount_max: 0 },
+  });
+  expect(result.structuredContent).toMatchObject({
+    applied_date_type: 'last_modified_date',
+    applied_award_amount_min: 0,
+    applied_award_amount_max: 0,
+  });
+  expect(http.calls).toHaveLength(3);
+  for (const call of http.calls)
+    expect(await call.request.json()).toMatchObject({
+      filters: {
+        time_period: [
+          { start_date: '2025-10-01', end_date: '2026-09-30', date_type: 'last_modified_date' },
+        ],
+        award_amounts: [{ lower_bound: 0, upper_bound: 0 }],
+      },
+    });
+  expect(renderedText(result)).toContain('last_modified_date');
+});
+
+it('sends date and amount together without changing cumulative DEF attribution', async () => {
+  const result = await runToolContract(spendingByCategoryTool, {
+    category: 'defc',
+    spending_level: 'award_financial',
+    filters: { time_period_end: '2025-9-30', date_type: 'new_awards_only', award_amount_min: 0.01 },
+  });
+  expect(result.structuredContent).toMatchObject({
+    applied_date_type: 'new_awards_only',
+    applied_award_amount_min: 0.01,
+    applied_spending_level: 'award_financial',
+  });
+  expect(await http.calls[0]?.request.json()).toMatchObject({
+    spending_level: 'award_financial',
+    filters: {
+      time_period: [
+        { start_date: '2007-10-01', end_date: '2025-09-30', date_type: 'new_awards_only' },
+      ],
+      award_amounts: [{ lower_bound: 0.01 }],
+    },
+  });
+  expect(renderedText(result)).toContain('award_amount_min=0.01');
+});
+
 it('preserves both awarding tiers for a canonical agency', async () => {
   const result = await runToolContract(spendingOverTimeTool, {
     group: 'fiscal_year',

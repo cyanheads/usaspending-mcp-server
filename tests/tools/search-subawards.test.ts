@@ -9,6 +9,7 @@ import { createFetchMock, runToolContract } from '@cyanheads/mcp-ts-core/testing
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { searchAwardsTool } from '@/mcp-server/tools/definitions/search-awards.tool.js';
 import { initUSASpendingService } from '@/services/usaspending/usaspending-service.js';
+import { markdownText } from '../helpers/markdown-text.js';
 
 const base = 'https://api.usaspending.gov/api/v2/';
 const search = `${base}search/spending_by_award/`;
@@ -55,6 +56,146 @@ beforeEach(() => {
 afterEach(() => http.restore());
 
 describe('cross-prime award search', () => {
+  it('keeps subaward amount and modification dates on rows and count', async () => {
+    answer(search, { results: [], page_metadata: { page: 1, hasNext: false } });
+    answer(count, { results: { subcontracts: 0 } });
+    const result = await run({
+      subawards: true,
+      award_ids: ['N0002417C2117'],
+      award_amount_min: 1_000_000_000,
+      time_period: {
+        start_date: '2024-1-1',
+        end_date: '2026-9-30',
+        date_type: 'last_modified_date',
+      },
+    });
+    expect(result.structuredContent).toMatchObject({
+      applied_date_type: 'last_modified_date',
+      applied_award_amount_min: 1_000_000_000,
+      notice: expect.stringContaining('award_amount_min=1000000000'),
+    });
+    expect(textOf(result)).toContain('last_modified_date');
+    for (const endpoint of [search, count])
+      expect(await requestBody(endpoint)).toMatchObject({
+        spending_level: 'subawards',
+        filters: {
+          award_amounts: [{ lower_bound: 1_000_000_000 }],
+          time_period: [
+            { start_date: '2024-01-01', end_date: '2026-09-30', date_type: 'last_modified_date' },
+          ],
+        },
+      });
+  });
+  it('identifies the sub-awardee and keeps prime classifications and locations distinct', async () => {
+    answer(search, {
+      results: [
+        {
+          'Prime Award ID': 'N0002417C2117',
+          'Sub-Awardee Name': 'BLUEFORGE ALLIANCE',
+          'Sub-Recipient UEI': 'F8PEZKXES8B1',
+          sub_award_recipient_id: null,
+          prime_award_recipient_id: 'prime-only',
+          'Sub-Award Description': 'SEE BELOW',
+          'Sub-Recipient Location': {
+            city_name: 'BRYAN',
+            state_code: 'TX',
+            location_country_code: 'USA',
+            address_line1: 'private',
+          },
+          NAICS: { code: '541330' },
+          PSC: { code: '1905' },
+          'Assistance Listing': { cfda_number: null },
+        },
+      ],
+      page_metadata: { page: 1, hasNext: false },
+    });
+    answer(count, { results: { subcontracts: 1 } });
+    const result = await run({ subawards: true, award_ids: ['n00024-17-c-2117'] });
+    for (const endpoint of [search, count])
+      expect(await requestBody(endpoint)).toMatchObject({
+        filters: { award_ids: ['n00024-17-c-2117', 'N00024-17-C-2117', 'N0002417C2117'] },
+      });
+    expect(outputOf(result).results).toEqual([
+      {
+        prime_award_id: 'N0002417C2117',
+        sub_awardee_name: 'BLUEFORGE ALLIANCE',
+        sub_awardee_uei: 'F8PEZKXES8B1',
+        description: 'SEE BELOW',
+        sub_awardee_location: { city: 'BRYAN', state: 'TX', country: 'USA' },
+        naics_code: '541330',
+        psc_code: '1905',
+      },
+    ]);
+    const text = markdownText(textOf(result));
+    for (const value of ['BRYAN', 'TX', 'USA', '541330', '1905', 'F8PEZKXES8B1', 'SEE BELOW'])
+      expect(text).toContain(value);
+    expect(text).not.toMatch(/private|prime-only/);
+  });
+
+  it('requests reported subgrant fields, omitting empty blocks and preserving multiple listings', async () => {
+    const id = '9adce466-3b6d-ecdb-7412-8082d6529b1f-C';
+    const description = 'Support [cohort](work)\n# Research';
+    answer(search, {
+      results: [
+        {
+          sub_award_recipient_id: id,
+          'Sub-Award Description': description,
+          NAICS: { code: null },
+          PSC: null,
+          'Sub-Recipient Location': { city_name: null },
+          'Assistance Listing': { cfda_number: '93.866' },
+        },
+        {
+          'Sub-Recipient Location': { location_country_code: 'CAN' },
+          'Assistance Listing': { cfda_number: '97.036, 97.048' },
+        },
+      ],
+      page_metadata: { page: 1, hasNext: false },
+    });
+    answer(count, { results: { subgrants: 2 } });
+    const result = await run({ subawards: true, award_type: 'grants' });
+    expect(await requestBody(search)).toMatchObject({
+      fields: expect.arrayContaining([
+        'Sub-Recipient UEI',
+        'sub_award_recipient_id',
+        'Sub-Award Description',
+        'Sub-Recipient Location',
+        'NAICS',
+        'PSC',
+        'Assistance Listing',
+      ]),
+    });
+    expect(outputOf(result).results).toEqual([
+      { sub_awardee_recipient_id: id, description, assistance_listing: '93.866' },
+      { sub_awardee_location: { country: 'CAN' }, assistance_listing: '97.036, 97.048' },
+    ]);
+    const text = markdownText(textOf(result));
+    expect(textOf(result)).toContain('Support \\[cohort\\](work)\\\n\\# Research');
+    for (const value of [
+      'Support [cohort](work)',
+      '# Research',
+      id,
+      '93.866',
+      '97.036, 97.048',
+      'CAN',
+    ])
+      expect(text).toContain(value);
+  });
+
+  it('passes a subaward number through both searches without inferring a prime identity', async () => {
+    answer(search, {
+      results: [{ 'Sub-Award ID': '1000042855', 'Prime Award ID': 'N0002417C2117' }],
+      page_metadata: { page: 1, hasNext: false },
+    });
+    answer(count, { results: { subcontracts: 1 } });
+    const result = await run({ subawards: true, award_ids: ['1000042855'] });
+    for (const endpoint of [search, count])
+      expect(await requestBody(endpoint)).toMatchObject({ filters: { award_ids: ['1000042855'] } });
+    expect(outputOf(result).results).toEqual([
+      { subaward_id: '1000042855', prime_award_id: 'N0002417C2117' },
+    ]);
+  });
+
   it('keeps the existing default prime request and prime result fields', async () => {
     answer(search, {
       results: [
@@ -582,8 +723,8 @@ describe('cross-prime award search', () => {
     answer(count, { spending_level: 'subawards', results: { subcontracts: 0, subgrants: 0 } });
     const miss = await run({ subawards: true, award_ids: ['n0002417c2117'] });
     expect(miss.structuredContent).toMatchObject({
-      applied_award_ids: 'n0002417c2117',
-      notice: expect.stringContaining('award_ids=n0002417c2117'),
+      applied_award_ids: 'n0002417c2117, N0002417C2117',
+      notice: expect.stringContaining('award_ids=n0002417c2117,N0002417C2117'),
     });
   });
 

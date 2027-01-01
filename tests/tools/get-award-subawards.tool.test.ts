@@ -161,7 +161,7 @@ describe('getAwardSubawardsTool', () => {
   it('declares no not-found reason — the upstream gives no such signal', () => {
     // A declared reason that can never fire is an unreachable recovery contract.
     const reasons = (getAwardSubawardsTool.errors ?? []).map((e) => e.reason);
-    expect(reasons).toEqual(['api_unavailable', 'api_timeout']);
+    expect(reasons).toEqual(['api_rejected', 'api_unavailable', 'api_timeout']);
   });
 
   it('throws when service call fails', async () => {

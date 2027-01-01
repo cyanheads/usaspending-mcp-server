@@ -181,6 +181,16 @@ export const getAwardTool = tool('usaspending_get_award', {
       .optional()
       .describe('Total amount of the subawards in USD; absent when upstream reports none'),
     date_signed: z.string().optional().describe('Date award was signed (YYYY-MM-DD)'),
+    last_modified_date: z
+      .string()
+      .optional()
+      .describe('Reported award record modification date (YYYY-MM-DD)'),
+    solicitation_id: z
+      .string()
+      .optional()
+      .describe(
+        'Solicitation number on the latest contract or IDV transaction. Search this number in SAM.gov Contract Opportunities.',
+      ),
     period_of_performance: z
       .object({
         start_date: z.string().optional().describe('Performance start date (YYYY-MM-DD)'),
@@ -463,9 +473,18 @@ export const getAwardTool = tool('usaspending_get_award', {
         'Verify the award_id from usaspending_search_awards results. IDs are case-sensitive and use the generated_internal_id format.',
     },
     {
+      reason: 'api_rejected',
+      code: JsonRpcErrorCode.InvalidParams,
+      when: 'USAspending explains why it rejected the request.',
+      retryable: false,
+      thrownBy: 'service',
+      recovery:
+        'Correct the value named in the USAspending error before retrying. If access was denied, ask the server operator to check access.',
+    },
+    {
       reason: 'api_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'USAspending.gov API is unreachable or returns an error.',
+      when: 'USAspending.gov is unreachable or returned a server error or unreadable response.',
       retryable: true,
       thrownBy: 'service',
       recovery: 'The API may be temporarily down. Retry the request after a few seconds.',
@@ -502,6 +521,10 @@ export const getAwardTool = tool('usaspending_get_award', {
     if (unavailable.length) ctx.enrich({ unavailable_sections: unavailable });
 
     const contractData = r.latest_transaction_contract_data;
+    const solicitation =
+      r.category === 'contract' || r.category === 'idv'
+        ? reported(contractData?.solicitation_identifier, [NOT_APPLICABLE])
+        : undefined;
     const pop = r.place_of_performance;
     const rcp = r.recipient;
 
@@ -654,6 +677,10 @@ export const getAwardTool = tool('usaspending_get_award', {
         ? { total_subaward_amount: r.total_subaward_amount }
         : {}),
       ...(r.date_signed ? { date_signed: r.date_signed } : {}),
+      ...(r.period_of_performance?.last_modified_date
+        ? { last_modified_date: r.period_of_performance.last_modified_date.slice(0, 10) }
+        : {}),
+      ...(solicitation ? { solicitation_id: solicitation } : {}),
       ...(periodOfPerformance ? { period_of_performance: periodOfPerformance } : {}),
       ...(placeOfPerformance ? { place_of_performance: placeOfPerformance } : {}),
       ...(recipient ? { recipient } : {}),
@@ -744,6 +771,10 @@ export const getAwardTool = tool('usaspending_get_award', {
     }
     if (result.date_signed)
       lines.push(`**Date Signed:** ${escapeMarkdownInline(result.date_signed)}`);
+    if (result.last_modified_date)
+      lines.push(`**Last modified:** ${escapeMarkdownInline(result.last_modified_date)}`);
+    if (result.solicitation_id)
+      lines.push(`**Solicitation ID:** ${escapeMarkdownInline(result.solicitation_id)}`);
 
     if (result.period_of_performance) {
       const p = result.period_of_performance;

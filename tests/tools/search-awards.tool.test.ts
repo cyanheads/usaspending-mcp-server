@@ -2229,11 +2229,38 @@ describe('searchAwardsTool matches_by_group (#125)', () => {
     expect(sc.page_metadata).toMatchObject({ total: 10, has_next: false });
     expect(sc.matches_by_group).toEqual(QUANTUM_BY_GROUP);
     expect(sc.notice).toContain(QUANTUM_OTHERS);
+    expect(sc.notice).toContain('The full contracts group adds C, D');
     expect(sc.notice).not.toContain('contracts 41');
     const text = raw(result);
     expect(text).toContain('**Total matches:** 10');
     expect(text).toContain('**Matches by award-type group:** contracts 41 |');
   });
+
+  it.each([
+    ['zero selected', ['02', '03', '04', '05'], 0, 1, true],
+    ['equal counts', ['02', '03', '04', '05'], 1, 1, false],
+    ['unavailable total', ['02', '03', '04', '05'], null, 2, false],
+    ['unavailable group', ['02', '03', '04', '05'], 0, null, false],
+    ['full group', ['grants'], 0, 1, false],
+  ] as const)(
+    'explains a partial group only with evidence: %s',
+    async (_, codes, total, group, explain) => {
+      answerCounts(
+        total === null ? unavailable() : { ...NO_MATCHES, grants: total },
+        group === null ? unavailable() : { ...NO_MATCHES, grants: group },
+      );
+      answerSearch(total ?? 0);
+      const result = await runToolContract(searchAwardsTool, {
+        recipient_name: 'Johns Hopkins University',
+        filters: { award_type_codes: [...codes] },
+      });
+      expect(result.isError).toBeFalsy();
+      for (const out of [contentOf(result).notice, markdownText(raw(result))]) {
+        expect(String(out).includes('The full grants group adds F001, F002')).toBe(explain);
+        expect(out).not.toContain('Other award-type groups');
+      }
+    },
+  );
 
   it('names contracts, and never grants, as another group on a grant search', async () => {
     answerCounts({ ...NO_MATCHES, grants: 1_130 }, QUANTUM);
@@ -2809,6 +2836,44 @@ describe('searchAwardsTool award_ids filter (#151, #150)', () => {
       notice: expect.stringContaining('award_ids=nnk14ma74c'),
     });
     expect(renderedContentText(result)).toContain('award_ids=nnk14ma74c');
+  });
+
+  it('keeps literal FAINs and partial PIIDs exact in both counts as well as the search', async () => {
+    const ids = ['EMT-2023-PD-0003', 'N00024-17-C-211', 'lowercase-uri'];
+    const result = await run({ award_ids: ids });
+    expect(searchFilters().award_ids).toEqual(ids);
+    expect(countCalls().map((call) => call.award_ids)).toEqual([ids, ids]);
+    expect(result.structuredContent).toMatchObject({ applied_award_ids: ids.join(', ') });
+  });
+
+  it('expands printed IDs after nested precedence, preserving literals in both counts and echoes', async () => {
+    const result = await run({
+      award_ids: ['ignored'],
+      filters: {
+        award_ids: [' n00024-17-c-2117 ', 'N0002417C2117', 'W911NF-22-2-0156', 'EMT-2023-PD-0003'],
+      },
+    });
+    const ids = [
+      'n00024-17-c-2117',
+      'N00024-17-C-2117',
+      'N0002417C2117',
+      'W911NF-22-2-0156',
+      'W911NF2220156',
+      'EMT-2023-PD-0003',
+    ];
+    expect(searchFilters().award_ids).toEqual(ids);
+    expect(countCalls().map((call) => call.award_ids)).toEqual([ids, ids]);
+    expect(result.structuredContent).toMatchObject({ applied_award_ids: ids.join(', ') });
+    expect(renderedContentText(result)).toContain(ids.join(', '));
+  });
+
+  it('expands a whole dashed keyword alias for the search and both counts', async () => {
+    const result = await run({ keywords: ['N00024-17-C-2117'] });
+    const terms = ['N00024-17-C-2117', 'N0002417C2117'];
+    expect(searchFilters().keywords).toEqual(terms);
+    expect(countCalls().map((call) => call.keywords)).toEqual([terms, terms]);
+    expect(result.structuredContent).toMatchObject({ applied_keyword: terms.join(', ') });
+    expect(renderedContentText(result)).toContain(terms.join(', '));
   });
 
   it('surfaces matches_by_group for mixed-group award_ids under default contracts', async () => {

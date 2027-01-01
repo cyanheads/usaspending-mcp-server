@@ -4,6 +4,7 @@
  */
 
 export { autocompleteFiltersTool } from './autocomplete-filters.tool.js';
+export { budgetBreakdownTool } from './budget-breakdown.tool.js';
 export { disasterSpendingTool } from './disaster-spending.tool.js';
 export { getAgencyTool } from './get-agency.tool.js';
 export { getAwardTool } from './get-award.tool.js';
@@ -18,11 +19,13 @@ export { listAgenciesTool } from './list-agencies.tool.js';
 export { searchAwardsTool } from './search-awards.tool.js';
 export { searchFederalAccountsTool } from './search-federal-accounts.tool.js';
 export { searchRecipientsTool } from './search-recipients.tool.js';
+export { searchTransactionsTool } from './search-transactions.tool.js';
 export { spendingByCategoryTool } from './spending-by-category.tool.js';
 export { spendingByGeographyTool } from './spending-by-geography.tool.js';
 export { spendingOverTimeTool } from './spending-over-time.tool.js';
 
 import { autocompleteFiltersTool } from './autocomplete-filters.tool.js';
+import { budgetBreakdownTool } from './budget-breakdown.tool.js';
 import { disasterSpendingTool } from './disaster-spending.tool.js';
 import { getAgencyTool } from './get-agency.tool.js';
 import { getAwardTool } from './get-award.tool.js';
@@ -37,6 +40,7 @@ import { listAgenciesTool } from './list-agencies.tool.js';
 import { searchAwardsTool } from './search-awards.tool.js';
 import { searchFederalAccountsTool } from './search-federal-accounts.tool.js';
 import { searchRecipientsTool } from './search-recipients.tool.js';
+import { searchTransactionsTool } from './search-transactions.tool.js';
 import { spendingByCategoryTool } from './spending-by-category.tool.js';
 import { spendingByGeographyTool } from './spending-by-geography.tool.js';
 import { spendingOverTimeTool } from './spending-over-time.tool.js';
@@ -44,7 +48,9 @@ import { spendingOverTimeTool } from './spending-over-time.tool.js';
 export const allToolDefinitions = [
   listAgenciesTool,
   autocompleteFiltersTool,
+  budgetBreakdownTool,
   searchAwardsTool,
+  searchTransactionsTool,
   getAwardTool,
   getAwardTransactionsTool,
   getAwardSubawardsTool,

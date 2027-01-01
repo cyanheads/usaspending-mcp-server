@@ -28,6 +28,7 @@ import {
 } from './award-scope-filters.js';
 import {
   ANALYTICS_DATE_FIELDS,
+  analyticsDateType,
   filledBoundNotice,
   floorViolationMessage,
   invertedRangeMessage,
@@ -37,6 +38,8 @@ import {
   AWARD_TYPE_CODES,
   AWARD_TYPE_GROUP_LIST,
   AWARD_TYPE_GROUP_NAMES_LIST,
+  amountFields,
+  amountNotice,
   analyticsTypeMismatch,
   applyLocationFilters,
   awardTypeCodesField,
@@ -54,10 +57,14 @@ import {
   normalizeAwardTypeCodes,
   normalizeEffectiveFilters,
   parentRecipientNotice,
+  RANGE_ENRICHMENT,
   RECIPIENT_FILTER_DESCRIPTION,
+  rangeEcho,
+  rangeError,
   resolveLocationFilters,
 } from './filters.js';
 import { formatCurrency } from './formatting.js';
+import { loanMeasureNotice } from './spending-measures.js';
 
 /** Award types sent when the call names none: contracts. */
 const DEFAULT_AWARD_TYPE_CODES = AWARD_TYPE_CODES.contracts;
@@ -80,7 +87,7 @@ export const spendingOverTimeTool = tool('usaspending_spending_over_time', {
           .array(z.string())
           .optional()
           .describe(
-            'Full-text keyword filters; each effective term needs at least three characters (whitespace-only entries are ignored, and whitespace in nonblank keywords is significant)',
+            'Full-text keyword filters, including spelling variants and compact forms of whole dashed PIIDs and Defense assistance numbers. Each effective term needs at least three characters (whitespace-only entries are ignored, and whitespace in nonblank keywords is significant).',
           ),
         award_type_codes: awardTypeCodesField(
           `Award type codes or group names (${AWARD_TYPE_GROUP_NAMES_LIST}; array or comma-separated string): ${AWARD_TYPE_GROUP_LIST}; groups may be mixed. When omitted, defaults to contracts (${DEFAULT_AWARD_TYPE_CODES.join(', ')}).`,
@@ -98,6 +105,8 @@ export const spendingOverTimeTool = tool('usaspending_spending_over_time', {
         ...AWARD_SCOPE_FILTER_FIELDS,
         recipient_name: ANALYTICS_RECIPIENT_NAME_FIELD,
         ...LOCATION_FILTER_FIELDS,
+        ...amountFields('analytics'),
+        date_type: analyticsDateType('time'),
         time_period_start: optionalIsoDate(
           'Start of the time window (YYYY-MM-DD), 2007-10-01 or later. Given alone, the window runs through today (UTC).',
         ),
@@ -145,7 +154,9 @@ export const spendingOverTimeTool = tool('usaspending_spending_over_time', {
             aggregated_amount: z
               .number()
               .optional()
-              .describe('Total obligation amount in USD for this period'),
+              .describe(
+                'Period obligations in USD. Loan transactions contribute original subsidy cost, which can be negative.',
+              ),
             contracts: z
               .number()
               .optional()
@@ -164,7 +175,10 @@ export const spendingOverTimeTool = tool('usaspending_spending_over_time', {
               .describe(
                 'IDV (Indefinite Delivery Vehicle) obligation amount in USD for this period',
               ),
-            loans: z.number().optional().describe('Loan obligation amount in USD for this period'),
+            loans: z
+              .number()
+              .optional()
+              .describe('Original loan subsidy cost in USD for this period, possibly negative'),
             other: z
               .number()
               .optional()
@@ -225,6 +239,7 @@ export const spendingOverTimeTool = tool('usaspending_spending_over_time', {
       .string()
       .optional()
       .describe('Recipient location sent, as normalized (e.g. country=USA, state=WA)'),
+    ...RANGE_ENRICHMENT,
     applied_time_period_start: z
       .string()
       .optional()
@@ -237,7 +252,7 @@ export const spendingOverTimeTool = tool('usaspending_spending_over_time', {
       .string()
       .optional()
       .describe(
-        'Discloses effective award-type and parent recipient attribution scope, prime-recipient matching when subawards is paired with recipient_types, composes any filled time-window bound, and names active code, contract, recipient, and location filters when no periods are returned.',
+        'Discloses loan measures, effective award-type and parent recipient attribution scope, prime-recipient matching when subawards is paired with recipient_types, composes any filled time-window bound, and names active code, contract, recipient, and location filters when no periods are returned.',
       ),
   },
 
@@ -303,9 +318,18 @@ export const spendingOverTimeTool = tool('usaspending_spending_over_time', {
         'Under USA (the default) or a US territory, send state as a postal code or 2-digit FIPS code. Send a short county or district code with its state, or a combined 5-digit county or 4-digit district code. Choose either county or district. Under another country, send its own 2-letter subdivision code and omit county and district.',
     },
     {
+      reason: 'api_rejected',
+      code: JsonRpcErrorCode.InvalidParams,
+      when: 'USAspending explains why it rejected the request.',
+      retryable: false,
+      thrownBy: 'service',
+      recovery:
+        'Correct the value named in the USAspending error before retrying. Check supported codes with usaspending_autocomplete_filters. If access was denied, ask the server operator to check access.',
+    },
+    {
       reason: 'api_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'USAspending.gov API is unreachable or returns an error.',
+      when: 'USAspending.gov is unreachable or returned a server error or unreadable response.',
       retryable: true,
       thrownBy: 'service',
       recovery: 'The API may be temporarily down. Retry the request after a few seconds.',
@@ -318,6 +342,27 @@ export const spendingOverTimeTool = tool('usaspending_spending_over_time', {
       thrownBy: 'service',
       recovery:
         'Narrow the filters — a shorter time_period or a coarser group — then retry the aggregation.',
+    },
+    {
+      reason: 'date_type_requires_range',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'A date_type was specified without any effective date bound.',
+      retryable: false,
+      recovery: 'Supply a start or end date, or omit date_type.',
+    },
+    {
+      reason: 'award_amount_range_inverted',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The effective award_amount_min exceeds award_amount_max.',
+      retryable: false,
+      recovery: 'Set award_amount_min at or below award_amount_max, or omit one bound.',
+    },
+    {
+      reason: 'subaward_date_type_unsupported',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'A subaward request used new_awards_only.',
+      retryable: false,
+      recovery: 'Use action_date, omit date_type, or set subawards to false.',
     },
     {
       reason: 'date_range_inverted',
@@ -388,7 +433,7 @@ export const spendingOverTimeTool = tool('usaspending_spending_over_time', {
     const scoped = resolveAwardScope(input.filters ?? {});
     if ('reason' in scoped) throw ctx.fail(scoped.reason, scoped.message);
     const awardScope = scoped.scope;
-    applyAwardScope(filters, awardScope);
+    const variantNotice = applyAwardScope(filters, awardScope, effective);
     const inverted = invertedRangeMessage(timePeriod, ANALYTICS_DATE_FIELDS);
     if (inverted) {
       throw ctx.fail('date_range_inverted', inverted);
@@ -397,6 +442,11 @@ export const spendingOverTimeTool = tool('usaspending_spending_over_time', {
     const beforeFloor = floorViolationMessage(timePeriod);
     if (beforeFloor) {
       throw ctx.fail('date_before_earliest', beforeFloor);
+    }
+    const invalid = rangeError(input.filters, timePeriod);
+    if (invalid) throw ctx.fail(invalid.reason, invalid.message);
+    if (input.subawards && input.filters?.date_type === 'new_awards_only') {
+      throw ctx.fail('subaward_date_type_unsupported', 'new_awards_only cannot filter subawards.');
     }
     /**
      * Upstream answers a code or contract filter no award type here can carry with $0 and no
@@ -466,22 +516,20 @@ export const spendingOverTimeTool = tool('usaspending_spending_over_time', {
       ...contractFilterEcho(contracts),
       ...awardScopeEcho(awardScope),
       ...locationFilterEcho(locations),
-      ...(timePeriod
-        ? {
-            applied_time_period_start: timePeriod.start_date,
-            applied_time_period_end: timePeriod.end_date,
-          }
-        : {}),
+      ...rangeEcho(input.filters, timePeriod),
     });
 
     // enrich.notice is last-wins, so every notice source joins into one string.
     const notices = [
+      loanMeasureNotice(filters, input.subawards ? 'subawards' : 'transactions'),
       ...agencies.notices,
+      variantNotice,
       `Totals and every breakdown are restricted to award type codes ${awardTypeCodes.join(', ')}${!supplied ? ' (contract default)' : ''}; excluded categories are not agency-wide zero spending.`,
       filledBoundNotice(timePeriod, ANALYTICS_DATE_FIELDS),
       parentRecipientNotice(effective.recipient_id),
       subawardRecipientTypesNotice(input.subawards === true, awardScope.recipient_types),
     ];
+    if (results.length === 0) notices.push(amountNotice(input.filters));
     if (results.length === 0) {
       const codeParts = [
         ...describeCodeFilters(codes),

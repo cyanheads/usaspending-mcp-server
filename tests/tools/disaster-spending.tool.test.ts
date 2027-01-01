@@ -532,7 +532,7 @@ describe('disasterSpendingTool', () => {
     });
     await disasterSpendingTool.handler(input, ctx);
 
-    const body = mockGetDisasterByCfda.mock.calls[0]?.[0] as Record<string, unknown>;
+    const body = mockGetDisasterByCfda.mock.calls[0]?.[1] as Record<string, unknown>;
     expect(body.pagination).toEqual({ page: 3, limit: 5, sort: 'obligation', order: 'desc' });
     expect(body.limit).toBeUndefined();
     expect(body.page).toBeUndefined();
@@ -908,7 +908,7 @@ describe('disasterSpendingTool limit above the 100 cap (#99)', () => {
     });
 
     expect(result.isError).toBeFalsy();
-    const body = mockGetDisasterByCfda.mock.calls[0]?.[0] as { pagination: unknown };
+    const body = mockGetDisasterByCfda.mock.calls[0]?.[1] as { pagination: unknown };
     expect(body.pagination).toEqual({ page: 2, limit: 100, sort: 'obligation', order: 'desc' });
     expect(sc(result)).toMatchObject({
       page_metadata: { limit: 100, page: 2 },
@@ -1372,7 +1372,7 @@ describe('disasterSpendingTool award_type_codes normalization (#149)', () => {
       filters: { def_codes: ['L'], award_type_codes: 'direct-payment' },
     });
     expect(cfda.isError).toBeFalsy();
-    expect(sentFilter(mockGetDisasterByCfda.mock.calls[0]?.[0])?.award_type_codes).toEqual([
+    expect(sentFilter(mockGetDisasterByCfda.mock.calls[0]?.[1])?.award_type_codes).toEqual([
       '06',
       '10',
       'F006',

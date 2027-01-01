@@ -1,5 +1,5 @@
 /**
- * @fileoverview Tool to aggregate federal spending by state, county, or congressional district.
+ * @fileoverview Aggregate federal spending by country, state, county or congressional district.
  * @module mcp-server/tools/definitions/spending-by-geography.tool
  */
 
@@ -28,6 +28,7 @@ import {
 import { countInput } from './count-limit.js';
 import {
   ANALYTICS_DATE_FIELDS,
+  analyticsDateType,
   filledBoundNotice,
   floorViolationMessage,
   invertedRangeMessage,
@@ -37,6 +38,8 @@ import {
 import {
   AWARD_TYPE_GROUP_LIST,
   AWARD_TYPE_GROUP_NAMES_LIST,
+  amountFields,
+  amountNotice,
   analyticsTypeMismatch,
   applyLocationFilters,
   awardTypeCodesField,
@@ -53,10 +56,14 @@ import {
   locationFilterEcho,
   normalizeEffectiveFilters,
   parentRecipientNotice,
+  RANGE_ENRICHMENT,
   RECIPIENT_FILTER_DESCRIPTION,
+  rangeEcho,
+  rangeError,
   resolveLocationFilters,
 } from './filters.js';
 import { formatCurrency } from './formatting.js';
+import { cumulativeMeasureNotice, loanMeasureNotice } from './spending-measures.js';
 
 /** Common filter fields for spending analytics tools */
 const SpendingFiltersSchema = z
@@ -65,7 +72,7 @@ const SpendingFiltersSchema = z
       .array(z.string())
       .optional()
       .describe(
-        'Full-text keyword filters; each effective term needs at least three characters (whitespace-only entries are ignored, and whitespace in nonblank keywords is significant)',
+        'Full-text keyword filters, including spelling variants and compact forms of whole dashed PIIDs and Defense assistance numbers. Each effective term needs at least three characters (whitespace-only entries are ignored, and whitespace in nonblank keywords is significant).',
       ),
     award_type_codes: awardTypeCodesField(
       `Award type codes or group names (${AWARD_TYPE_GROUP_NAMES_LIST}; array or comma-separated string): ${AWARD_TYPE_GROUP_LIST}. Groups may be mixed here. Omit to aggregate every type.`,
@@ -83,6 +90,8 @@ const SpendingFiltersSchema = z
     ...AWARD_SCOPE_FILTER_FIELDS,
     recipient_name: ANALYTICS_RECIPIENT_NAME_FIELD,
     ...LOCATION_FILTER_FIELDS,
+    ...amountFields('analytics'),
+    date_type: analyticsDateType('geography'),
     time_period_start: optionalIsoDate(
       'Start of time period (YYYY-MM-DD), 2007-10-01 or later. Given alone, the period runs through today (UTC).',
     ),
@@ -141,6 +150,7 @@ const ALL_AWARD_TYPE_CODES = [
 
 /** The `shape_code` form each layer returns, and so the form `shape_codes` selects by. */
 const SHAPE_CODE_FORM = {
+  country: 'a 3-character alphanumeric country code ("UKR" or "AX2")',
   state: 'a 2-letter postal code ("NY")',
   county: 'a 5-digit state + county FIPS code ("36117")',
   district: 'a 4-digit state FIPS + district number ("3623")',
@@ -149,19 +159,25 @@ const SHAPE_CODE_FORM = {
 export const spendingByGeographyTool = tool('usaspending_spending_by_geography', {
   title: 'Spending by Geography',
   description:
-    'Aggregate federal spending by state, county, or congressional district. Useful for per-capita analysis, regional comparisons, and mapping federal investment patterns. Filter by keyword, award type, agency, recipient, NAICS code, Assistance Listing, PSC, DEF code, extent competed, set-aside, contract pricing, place of performance or recipient location, or date range. The contract filters extent_competed_type_codes, set_aside_type_codes, and contract_pricing_type_codes take the FPDS codes usaspending_get_award returns: 1–8 letters or digits, sent uppercased; an empty list is unset, several values match any of them, and an unknown code matches nothing. Only contracts and IDVs carry these codes, so a call whose award types are all assistance codes is rejected as contract_filters_type_mismatch. scope picks the location results are grouped by, separately from the location filters: the counties of one state are geo_layer county with filters.place_of_performance_location set to that state and scope place_of_performance. Areas are ranked by obligation and capped at limit; to retrieve specific areas, including ones ranked past the cap, list their codes in shape_codes — a 2-letter postal code for state, a 5-digit state + county FIPS code for county, or a 4-digit state FIPS + district number for district — NOT place names. Resolve a state, county, or district name to its code with usaspending_autocomplete_filters type=location. Chain per-capita results with Census population data for meaningful comparisons.',
+    'Aggregate federal spending by country, state, county or congressional district. Useful for per-capita analysis, regional comparisons, and mapping federal investment patterns. Filter by keyword, award type, agency, recipient, NAICS code, Assistance Listing, PSC, DEF code, extent competed, set-aside, contract pricing, place of performance or recipient location, or date range. The contract filters extent_competed_type_codes, set_aside_type_codes, and contract_pricing_type_codes take the FPDS codes usaspending_get_award returns: 1–8 letters or digits, sent uppercased; an empty list is unset, several values match any of them, and an unknown code matches nothing. Only contracts and IDVs carry these codes, so a call whose award types are all assistance codes is rejected as contract_filters_type_mismatch. scope picks the location results are grouped by, separately from the location filters: the counties of one state are geo_layer county with filters.place_of_performance_location set to that state and scope place_of_performance. Areas are ranked by obligation and capped at limit; to retrieve specific areas, including ones ranked past the cap, list their codes in shape_codes — a 3-character country code, a 2-letter postal code for state, a 5-digit state + county FIPS code for county, or a 4-digit state FIPS + district number for district — NOT place names. Resolve a country, state, county, or district name to its code with usaspending_autocomplete_filters type=location. Chain per-capita results with Census population data for meaningful comparisons.',
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: true },
 
   input: z.object({
+    spending_level: z
+      .enum(['transactions', 'awards'])
+      .optional()
+      .describe(
+        'transactions (default) sums obligations for matching actions. awards returns whole-award obligations and outlays to date and cannot be paired with subawards. Dates then select awards, by default signed by the end with latest action on or after the start.',
+      ),
     scope: z
       .enum(['place_of_performance', 'recipient_location'])
       .describe(
         'Which location to aggregate by: place_of_performance (where work is done) or recipient_location (where the recipient is based)',
       ),
     geo_layer: z
-      .enum(['state', 'county', 'district'])
+      .enum(['state', 'county', 'district', 'country'])
       .describe(
-        'Geographic granularity: state (states, DC, and territories), county (county-level), or district (congressional district)',
+        'Geographic granularity: country (worldwide), state (states, DC, and territories), county (county-level), or district (congressional district)',
       ),
     filters: SpendingFiltersSchema,
     limit: countInput()
@@ -173,16 +189,16 @@ export const spendingByGeographyTool = tool('usaspending_spending_by_geography',
       .array(
         z
           .string()
-          .regex(/^(?:[A-Za-z]{2}|\d{4,5})$/)
+          .regex(/^(?:[A-Za-z]{2}|[A-Za-z0-9]{3}|\d{4,5})$/)
           .describe(
-            'One area code: 2-letter postal code (e.g. "NY"), 5-digit county FIPS (e.g. "36117"), or 4-digit district code (e.g. "3623")',
+            'One area code: 3-character alphanumeric country code (e.g. "UKR", "AX2"), 2-letter postal code (e.g. "NY"), 5-digit county FIPS (e.g. "36117"), or 4-digit district code (e.g. "3623")',
           ),
       )
       .min(1)
       .max(500)
       .optional()
       .describe(
-        'Return only these areas (1–500 codes), in the shape_code form this tool returns for geo_layer: 2-letter postal code for state ("NY"), 5-digit state + county FIPS for county ("36117" is Wayne County, NY), or 4-digit state FIPS + 2-digit district number for district ("3623" is NY-23, "5600" is Wyoming\'s at-large seat). usaspending_autocomplete_filters type=location resolves a state, county, or district name to its code. Selection runs over every area the filters matched, so it reaches areas ranked past limit; selected areas stay ranked by aggregated_amount and capped at limit. A code that matches no area is named in the notice.',
+        'Return only these areas (1–500 codes), in the shape_code form this tool returns for geo_layer: 3-character alphanumeric country code ("UKR" or "AX2"), 2-letter postal code for state ("NY"), 5-digit state + county FIPS for county ("36117" is Wayne County, NY), or 4-digit state FIPS + 2-digit district number for district ("3623" is NY-23, "5600" is Wyoming\'s at-large seat). usaspending_autocomplete_filters type=location resolves a country, state, county, or district name to its code. Selection runs over every area the filters matched, so it reaches areas ranked past limit; selected areas stay ranked by aggregated_amount and capped at limit. A code that matches no area is named in the notice.',
       ),
     subawards: z
       .boolean()
@@ -207,7 +223,7 @@ export const spendingByGeographyTool = tool('usaspending_spending_by_geography',
               .string()
               .optional()
               .describe(
-                'Area code, the form shape_codes takes: 2-letter postal code (state), 5-digit state + county FIPS (county), or 4-digit state FIPS + district number (district). Absent on the row for spending with no recorded location.',
+                'Area code, the form shape_codes takes: 3 alphanumeric characters (country), 2-letter postal code (state), 5-digit state + county FIPS (county), or 4-digit state FIPS + district number (district). Absent on the row for spending with no recorded location.',
               ),
             display_name: z
               .string()
@@ -216,7 +232,13 @@ export const spendingByGeographyTool = tool('usaspending_spending_by_geography',
             aggregated_amount: z
               .number()
               .optional()
-              .describe('Total obligation amount in USD for this geographic area'),
+              .describe(
+                'Area obligations in USD. Loan transactions contribute original subsidy cost, which can be negative.',
+              ),
+            total_outlays: z
+              .number()
+              .optional()
+              .describe('Cumulative outlays in USD on matching whole awards, when reported'),
             population: z
               .number()
               .optional()
@@ -240,6 +262,9 @@ export const spendingByGeographyTool = tool('usaspending_spending_by_geography',
   // Agent-facing context: scope, layer, count, the applied filters, disclosure of the
   // no-filter award-type default, the client-side cap, and a recovery notice for empty results.
   enrichment: {
+    applied_spending_level: z
+      .enum(['transactions', 'awards', 'subawards'])
+      .describe('Basis of the geography amounts, including subaward mode'),
     applied_award_type_codes: z
       .string()
       .optional()
@@ -254,7 +279,7 @@ export const spendingByGeographyTool = tool('usaspending_spending_by_geography',
       .describe('Location scope applied: place_of_performance or recipient_location'),
     applied_geo_layer: z
       .string()
-      .describe('Geographic granularity applied: state, county, or district'),
+      .describe('Geographic granularity applied: country, state, county or district'),
     area_count: z.number().describe('Number of geographic areas returned'),
     applied_shape_codes: z
       .string()
@@ -291,6 +316,7 @@ export const spendingByGeographyTool = tool('usaspending_spending_by_geography',
       .string()
       .optional()
       .describe('Recipient location sent, as normalized (e.g. country=USA, state=WA)'),
+    ...RANGE_ENRICHMENT,
     applied_time_period_start: z
       .string()
       .optional()
@@ -318,7 +344,7 @@ export const spendingByGeographyTool = tool('usaspending_spending_by_geography',
       .string()
       .optional()
       .describe(
-        'Discloses paging, unmatched shape_codes, the use of available coverage without a date filter or any filled date bound, parent recipient attribution scope, and prime-recipient matching when subawards is paired with recipient_types. On empty results, names active scope filters and how to broaden them.',
+        'Discloses loan measures, cumulative amounts, paging, unmatched shape_codes, the use of available coverage without a date filter or any filled date bound, parent recipient attribution scope, and prime-recipient matching when subawards is paired with recipient_types. On empty results, names active scope filters and how to broaden them.',
       ),
   },
 
@@ -327,6 +353,13 @@ export const spendingByGeographyTool = tool('usaspending_spending_by_geography',
   },
 
   errors: [
+    {
+      reason: 'incompatible_spending_level',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'Whole-award amounts were requested with subawards enabled.',
+      recovery: 'Set subawards to false or use spending_level transactions for subaward amounts.',
+      retryable: false,
+    },
     {
       reason: 'invalid_keyword',
       code: JsonRpcErrorCode.ValidationError,
@@ -384,9 +417,18 @@ export const spendingByGeographyTool = tool('usaspending_spending_by_geography',
         'Under USA (the default) or a US territory, send state as a postal code or 2-digit FIPS code. Send a short county or district code with its state, or a combined 5-digit county or 4-digit district code. Choose either county or district. Under another country, send its own 2-letter subdivision code and omit county and district.',
     },
     {
+      reason: 'api_rejected',
+      code: JsonRpcErrorCode.InvalidParams,
+      when: 'USAspending explains why it rejected the request.',
+      retryable: false,
+      thrownBy: 'service',
+      recovery:
+        'Correct the value named in the USAspending error before retrying. Check supported codes with usaspending_autocomplete_filters. If access was denied, ask the server operator to check access.',
+    },
+    {
       reason: 'api_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'USAspending.gov API is unreachable or returns an error.',
+      when: 'USAspending.gov is unreachable or returned a server error or unreadable response.',
       retryable: true,
       thrownBy: 'service',
       recovery: 'The API may be temporarily down. Retry the request after a few seconds.',
@@ -399,6 +441,27 @@ export const spendingByGeographyTool = tool('usaspending_spending_by_geography',
       thrownBy: 'service',
       recovery:
         'Narrow the filters — a shorter time_period or a coarser geo_layer — then retry the aggregation.',
+    },
+    {
+      reason: 'date_type_requires_range',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'A date_type was specified without any effective date bound.',
+      retryable: false,
+      recovery: 'Supply a start or end date, or omit date_type.',
+    },
+    {
+      reason: 'award_amount_range_inverted',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The effective award_amount_min exceeds award_amount_max.',
+      retryable: false,
+      recovery: 'Set award_amount_min at or below award_amount_max, or omit one bound.',
+    },
+    {
+      reason: 'subaward_date_type_unsupported',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'A subaward request used new_awards_only.',
+      retryable: false,
+      recovery: 'Use action_date, omit date_type, or set subawards to false.',
     },
     {
       reason: 'date_range_inverted',
@@ -448,6 +511,13 @@ export const spendingByGeographyTool = tool('usaspending_spending_by_geography',
     });
     const svc = getUSASpendingService();
 
+    if (input.subawards && input.spending_level === 'awards') {
+      throw ctx.fail(
+        'incompatible_spending_level',
+        'Whole-award totals cannot describe subawards.',
+      );
+    }
+    const level = input.subawards ? 'subawards' : (input.spending_level ?? 'transactions');
     const effective = normalizeEffectiveFilters(input.filters ?? {});
     if ('reason' in effective) throw ctx.fail(effective.reason, effective.message);
     if (input.subawards === true && effective.recipient_id) {
@@ -469,7 +539,7 @@ export const spendingByGeographyTool = tool('usaspending_spending_by_geography',
     const scoped = resolveAwardScope(input.filters ?? {});
     if ('reason' in scoped) throw ctx.fail(scoped.reason, scoped.message);
     const awardScope = scoped.scope;
-    applyAwardScope(filters, awardScope);
+    const variantNotice = applyAwardScope(filters, awardScope, effective);
     const inverted = invertedRangeMessage(timePeriod, ANALYTICS_DATE_FIELDS);
     if (inverted) {
       throw ctx.fail('date_range_inverted', inverted);
@@ -478,6 +548,11 @@ export const spendingByGeographyTool = tool('usaspending_spending_by_geography',
     const beforeFloor = floorViolationMessage(timePeriod);
     if (beforeFloor) {
       throw ctx.fail('date_before_earliest', beforeFloor);
+    }
+    const invalid = rangeError(input.filters, timePeriod);
+    if (invalid) throw ctx.fail(invalid.reason, invalid.message);
+    if (input.subawards && input.filters?.date_type === 'new_awards_only') {
+      throw ctx.fail('subaward_date_type_unsupported', 'new_awards_only cannot filter subawards.');
     }
     // Upstream answers a code or contract filter no award type here can carry with $0 and no message.
     const mismatch = analyticsTypeMismatch(
@@ -507,6 +582,7 @@ export const spendingByGeographyTool = tool('usaspending_spending_by_geography',
         geo_layer: input.geo_layer,
         filters,
         subawards: input.subawards ?? false,
+        ...(input.spending_level && { spending_level: input.spending_level }),
       },
       ctx,
     );
@@ -516,6 +592,9 @@ export const spendingByGeographyTool = tool('usaspending_spending_by_geography',
       ...(r.display_name ? { display_name: r.display_name } : {}),
       ...(typeof r.aggregated_amount === 'number'
         ? { aggregated_amount: r.aggregated_amount }
+        : {}),
+      ...(level === 'awards' && typeof r.total_outlays === 'number'
+        ? { total_outlays: r.total_outlays }
         : {}),
       ...(typeof r.population === 'number' ? { population: r.population } : {}),
       ...(typeof r.per_capita === 'number' ? { per_capita: r.per_capita } : {}),
@@ -537,6 +616,7 @@ export const spendingByGeographyTool = tool('usaspending_spending_by_geography',
     const unmatched = wanted ? [...wanted].filter((code) => !matchedCodes.has(code)) : [];
 
     ctx.enrich({
+      applied_spending_level: level,
       applied_scope: input.scope,
       applied_geo_layer: input.geo_layer,
       area_count: results.length,
@@ -554,12 +634,7 @@ export const spendingByGeographyTool = tool('usaspending_spending_by_geography',
       ...contractFilterEcho(contracts),
       ...awardScopeEcho(awardScope),
       ...locationFilterEcho(locations),
-      ...(timePeriod
-        ? {
-            applied_time_period_start: timePeriod.start_date,
-            applied_time_period_end: timePeriod.end_date,
-          }
-        : {}),
+      ...rangeEcho(input.filters, timePeriod),
       ...(defaultedAwardTypes
         ? {
             applied_award_type_default:
@@ -570,7 +645,7 @@ export const spendingByGeographyTool = tool('usaspending_spending_by_geography',
 
     // enrich.notice is last-wins, and enrich.truncated writes the notice too, so
     // every notice source joins into one string written after both.
-    const notices: (string | undefined)[] = [...agencies.notices];
+    const notices: (string | undefined)[] = [...agencies.notices, variantNotice];
     if (selected.length > results.length) {
       const ceiling = results.at(-1)?.aggregated_amount;
       const guidance = wanted
@@ -590,10 +665,13 @@ export const spendingByGeographyTool = tool('usaspending_spending_by_geography',
       );
     }
     notices.push(
+      cumulativeMeasureNotice(level),
+      loanMeasureNotice(filters, level),
       timePeriod ? filledBoundNotice(timePeriod, ANALYTICS_DATE_FIELDS) : NO_DATE_FILTER_NOTICE,
       parentRecipientNotice(effective.recipient_id),
       subawardRecipientTypesNotice(input.subawards === true, awardScope.recipient_types),
     );
+    if (results.length === 0) notices.push(amountNotice(input.filters));
     if (areas.length === 0) {
       const codeParts = [
         ...describeCodeFilters(codes),
@@ -622,6 +700,7 @@ export const spendingByGeographyTool = tool('usaspending_spending_by_geography',
   },
 
   format: (result) => {
+    const outlays = result.results.some((r) => r.total_outlays !== undefined);
     const lines: string[] = [
       `## Federal Spending by Geography`,
       ...(result.applied_subawards !== undefined
@@ -629,15 +708,22 @@ export const spendingByGeographyTool = tool('usaspending_spending_by_geography',
         : []),
       `**Scope:** ${escapeMarkdownInline(result.scope)} | **Layer:** ${escapeMarkdownInline(result.geo_layer)} | **Areas:** ${result.total} of ${escapeMarkdownInline(String(result.total_areas_available))} matched`,
       '',
-      '| Area | Code | Obligation | Population | Per Capita |',
-      '|:-----|:-----|:-----------|:-----------|:-----------|',
+      `| Area | Code | ${result.applied_subawards ? 'Subawards' : 'Obligation'} |${outlays ? ' Outlays |' : ''} Population | Per Capita |`,
+      `|:-----|:-----|:-----------|${outlays ? ':--------|' : ''}:-----------|:-----------|`,
     ];
     for (const r of result.results) {
+      const label =
+        !r.shape_code && result.geo_layer === 'country'
+          ? 'Unattributed (no recorded country)'
+          : (r.display_name ?? 'N/A');
+      const outlay = outlays
+        ? ` ${r.total_outlays !== undefined ? formatCurrency(r.total_outlays) : 'N/A'} |`
+        : '';
       const amt = r.aggregated_amount !== undefined ? formatCurrency(r.aggregated_amount) : 'N/A';
       const pop = r.population !== undefined ? r.population.toLocaleString() : 'N/A';
       const perCap = r.per_capita !== undefined ? formatCurrency(r.per_capita) : 'N/A';
       lines.push(
-        `| ${escapeMarkdownInline(r.display_name ?? 'N/A')} | ${escapeMarkdownInline(r.shape_code ?? 'N/A')} | ${amt} | ${pop} | ${perCap} |`,
+        `| ${escapeMarkdownInline(label)} | ${escapeMarkdownInline(r.shape_code ?? 'N/A')} | ${amt} |${outlay} ${pop} | ${perCap} |`,
       );
     }
     return [{ type: 'text', text: lines.join('\n') }];

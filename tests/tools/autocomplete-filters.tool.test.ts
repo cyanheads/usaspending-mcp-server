@@ -1086,6 +1086,47 @@ describe('type location (#108)', () => {
     expect(content).not.toMatch(/PERU|CUBA|COUNTRY|original/i);
   });
 
+  it('returns usable country codes alongside a state with the same name', async () => {
+    const result = await run('Georgia', {
+      results: {
+        states: [{ state_name: 'GEORGIA' }],
+        countries: [
+          { country_code: 'GEO', country_name: 'GEORGIA' },
+          { country_code: 'GE', country_name: 'GEORGIA' },
+          { country_code: 'GEO', country_name: null },
+        ],
+        cities: [{ city_name: 'GEORGIA' }],
+      },
+    });
+    expect(rowsOf(result)).toEqual([
+      { kind: 'state', code: 'GA', name: 'GEORGIA' },
+      { kind: 'country', code: 'GEO', name: 'GEORGIA' },
+    ]);
+    expect(textOf(result)).toMatch(/Kind:\s+country \|\s+Code:\s+GEO \|\s+Name:\s+GEORGIA/);
+  });
+
+  it('selects three-character geography codes and discloses country truncation', async () => {
+    const result = await run(
+      'U',
+      {
+        results: {
+          countries: [
+            { country_name: 'UKRAINE', country_code: 'UKR' },
+            { country_name: 'UNITED STATES', country_code: 'USA' },
+          ],
+        },
+      },
+      1,
+    );
+    expect(rowsOf(result)).toEqual([{ kind: 'country', code: 'UKR', name: 'UKRAINE' }]);
+    expect(result.structuredContent).toMatchObject({ truncated: true, shown: 1, cap: 1 });
+    expect(textOf(result)).toContain('More matches exist');
+    const special = await run('Guantanamo', {
+      results: { countries: [{ country_name: 'GUANTANAMO BAY NAVAL BASE', country_code: 'AX2' }] },
+    });
+    expect(textOf(special)).toMatch(/Code:\s+AX2/);
+  });
+
   it('maps districts as state FIPS + district number, at-large and DC included', async () => {
     const result = await run('D', {
       results: {
@@ -1141,7 +1182,7 @@ describe('type location (#108)', () => {
   });
 
   it.each([
-    ['countries and cities only', 'Denmark', DENMARK],
+    ['country missing its code and cities only', 'Denmark', DENMARK],
     ['a ZIP code only', '98101', ZIP_98101],
     ['nothing', 'Federated', { count: 0, results: {}, messages: [''] }],
     [
@@ -1150,7 +1191,7 @@ describe('type location (#108)', () => {
       { results: { states: [{ state_name: 'FEDERATED STATES OF MICRONESIA', country_name: US }] } },
     ],
   ])(
-    'fails as no_match naming the three kinds when the search matches %s',
+    'fails as no_match naming the four kinds when the search matches %s',
     async (_, text, body) => {
       const result = await run(text, body);
 
@@ -1160,13 +1201,15 @@ describe('type location (#108)', () => {
           code: JsonRpcErrorCode.NotFound,
           data: {
             reason: 'no_match',
-            recovery: { hint: expect.stringContaining('countries, cities, or ZIP codes') },
+            recovery: { hint: expect.stringContaining('Cities and ZIP codes are excluded') },
           },
         },
       });
       const content = textOf(result);
-      expect(content).toContain(`No US state, county, or congressional district matched "${text}"`);
-      expect(content).toContain('not countries, cities, or ZIP codes');
+      expect(content).toContain(
+        `No country, US state, county, or congressional district matched "${text}"`,
+      );
+      expect(content).toContain('Cities and ZIP codes are excluded');
     },
   );
 

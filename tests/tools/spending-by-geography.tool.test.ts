@@ -53,7 +53,14 @@ describe('spendingByGeographyTool row fields (#82)', () => {
   it('advertises no award_count, which the endpoint never returns', () => {
     const rowShape = spendingByGeographyTool.output.shape.results.element.shape;
     expect(Object.keys(rowShape).sort()).toEqual(
-      ['aggregated_amount', 'display_name', 'per_capita', 'population', 'shape_code'].sort(),
+      [
+        'aggregated_amount',
+        'display_name',
+        'per_capita',
+        'population',
+        'shape_code',
+        'total_outlays',
+      ].sort(),
     );
   });
 

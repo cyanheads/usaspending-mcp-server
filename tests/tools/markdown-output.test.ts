@@ -8,6 +8,9 @@ import { spendingByGeographyTool } from '@/mcp-server/tools/definitions/spending
 import { markdownText } from '../helpers/markdown-text.js';
 
 describe('upstream text rendered as data', () => {
+  it('joins inline tokens without adding line breaks around formatting or soft breaks', () => {
+    expect(markdownText('**Work:** one\ntwo')).toBe('Work: one\ntwo');
+  });
   it('preserves a heading, free text, and an address through CommonMark', () => {
     const name = 'A*p* [recipient](https://example.com)';
     const address = '123 <b>Main</b> `Street`';

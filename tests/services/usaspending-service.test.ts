@@ -1421,16 +1421,45 @@ describe('USASpendingService upstream-failure contract (#57)', () => {
     expect(err.data?.recovery).toBeUndefined();
   });
 
-  it('adds no api_* reason to a 4xx', async () => {
-    stubSequence(respond(422, '{"detail":"Field \'def_codes\' is required"}'));
-    const svc = newServiceWith({ timeoutMs: 60_000, retryBudgetMs: 60_000 });
+  it.each([
+    [429, JsonRpcErrorCode.RateLimited],
+    [408, JsonRpcErrorCode.Timeout],
+    [425, JsonRpcErrorCode.Timeout],
+  ] as const)(
+    'keeps HTTP %i distinct from rejected values even with detail',
+    async (status, code) => {
+      stubSequence(respond(status, '{"detail":"Try later"}'));
+      const err = await settle(newService().getDisasterByCfda('award', {}, ctx));
 
-    const err = await settle(svc.getDisasterByCfda({}, ctx));
+      expect(err.code).toBe(code);
+      expect(err.data?.reason).not.toBe('api_rejected');
+      expect(err.data?.retryable).not.toBe(false);
+    },
+  );
 
-    expect(err.code).toBe(JsonRpcErrorCode.ValidationError);
+  it('leaves an unexplained HTTP 400 without a rejection reason', async () => {
+    stubSequence(respond(400, '{"detail":null}'));
+    const err = await settle(newService().getDisasterByCfda('award', {}, ctx));
+
+    expect(err.code).toBe(JsonRpcErrorCode.InvalidParams);
     expect(err.data?.reason).toBeUndefined();
-    expect(err.data?.recovery).toBeUndefined();
   });
+
+  it.each([
+    [400, JsonRpcErrorCode.InvalidParams, { detail: 'Unknown code' }],
+    [422, JsonRpcErrorCode.ValidationError, { message: 'Choose a group' }],
+  ] as const)(
+    'tags an explained HTTP %i without changing its code (#175)',
+    async (status, code, body) => {
+      const calls = stubSequence(respond(status, JSON.stringify(body)));
+      const err = await settle(newService().getDisasterByCfda('award', {}, ctx));
+
+      expect(calls).toHaveBeenCalledTimes(1);
+      expect(err.code).toBe(code);
+      expect(err.data).toMatchObject({ status, reason: 'api_rejected', retryable: false });
+      expect(err.data?.recovery).toBeUndefined();
+    },
+  );
 
   it('still resolves a getEntity 400/404 miss to undefined under a contract ctx', async () => {
     stubSequence(respond(404, '{"detail":"Agency with a toptier code of \'999\' does not exist"}'));

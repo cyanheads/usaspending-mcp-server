@@ -21,6 +21,7 @@ import {
   describeAgencyFilters,
   resolveAgencyFilters,
 } from './agency-filters.js';
+import { awardIdVariants } from './award-identifiers.js';
 import {
   AWARD_SCOPE_FILTER_ENRICHMENT,
   AWARD_SCOPE_FILTER_FIELDS,
@@ -33,6 +34,7 @@ import {
 import { countLimit, LimitClampSchema, limitClampTrailer } from './count-limit.js';
 import {
   ANALYTICS_DATE_FIELDS,
+  AWARD_DATE_TYPE,
   blankableIsoDate,
   type DateFields,
   filledBoundNotice,
@@ -47,9 +49,12 @@ import {
   AWARD_TYPE_CODES,
   AWARD_TYPE_GROUP_LIST,
   AWARD_TYPE_GROUP_NAMES_LIST,
+  amountFields,
+  amountNotice,
   applyCodeFilters,
   applyContractFilters,
   applyLocationFilters,
+  applyRanges,
   awardTypeCodesField,
   CODE_FILTER_FIELDS,
   CONTRACT_FILTER_ENRICHMENT,
@@ -68,6 +73,9 @@ import {
   normalizeContractFilters,
   normalizeEffectiveFilters,
   PROCUREMENT_AWARD_TYPE_CODES,
+  RANGE_ENRICHMENT,
+  rangeEcho,
+  rangeError,
   resolveLocationFilters,
 } from './filters.js';
 import { formatCurrency } from './formatting.js';
@@ -111,7 +119,6 @@ const AWARD_SEARCH_FIELDS = [
   'Primary Place of Performance',
   'Place of Performance State Code',
   'Place of Performance Country Code',
-  'Awarding Agency Code',
   'agency_slug',
 ];
 
@@ -143,7 +150,14 @@ const PRIME_SORTS = [
   ...new Set<AwardSort>(CONTRACT_SORTS).difference(new Set(LOAN_SORTS)),
   ...LOAN_SORTS,
 ];
-const SEARCH_SORTS = [...new Set([...PRIME_SORTS, ...SUBAWARD_SORTS])];
+/** USAspending references/def_codes/ groups. A filtered amount sums only the selected codes in its group. */
+const INFRASTRUCTURE_CODES = ['Z', '1'];
+const COVID_CODES = ['L', 'M', 'N', 'O', 'P', 'U', 'V'];
+const INFRASTRUCTURE_FIELDS = ['Infrastructure Obligations', 'Infrastructure Outlays'] as const;
+const COVID_FIELDS = ['COVID-19 Obligations', 'COVID-19 Outlays'] as const;
+const SEARCH_SORTS = [
+  ...new Set([...PRIME_SORTS, ...SUBAWARD_SORTS, ...INFRASTRUCTURE_FIELDS, ...COVID_FIELDS]),
+];
 
 interface AwardTypeGroup {
   codes: readonly string[];
@@ -269,6 +283,12 @@ function otherGroupsNotice(selected: AwardTypeGroupName, matches: AwardCounts): 
   return `Other award-type groups match these filters: ${others.map((name) => `${name} ${matches[name].toLocaleString()} (award_type_codes ${AWARD_TYPE_GROUPS[name].codes.join(', ')})`).join(', ')}. Search one by setting award_type_codes to its codes.`;
 }
 
+/** Keep the requested split intact so callers can retry it without broadening their search. */
+function remainingCodesNotice(name: AwardTypeGroupName, selected: readonly string[]) {
+  const missing = AWARD_TYPE_GROUPS[name].codes.filter((code) => !selected.includes(code));
+  return missing.length ? `The full ${name} group adds ${missing.join(', ')}.` : undefined;
+}
+
 /** Paging guidance before the 10,000-result offset where the cursor pair stops. */
 const CURSOR_GUIDANCE = `More results may remain — request the next page, or chain last_record_sort_value + last_record_unique_id from page_metadata to page past the ${MAX_PAGE_OFFSET.toLocaleString()}-result page-number limit. The cursor pair stops being returned once page × limit reaches ${CURSOR_WINDOW_OFFSET.toLocaleString()}, so capture it before then; a short or empty page marks the true end.`;
 
@@ -291,6 +311,8 @@ function knownTotalGuidance(page: number, limit: number, total: number): string 
   return parts.join(' ');
 }
 
+const AMOUNT_FIELDS = amountFields('award-search');
+
 /**
  * Whole award identifiers (contract PIID, grant FAIN, or assistance URI),
  * declared flat and as a pointer twin in `filters`. Award-search-only.
@@ -300,15 +322,19 @@ const AWARD_IDS_FIELD = {
     .array(z.string())
     .optional()
     .describe(
-      'Filter by whole award identifiers (contract PIID, grant FAIN, or assistance URI), matched exactly and case-sensitively. Several values match any listed award; surrounding whitespace is trimmed and blank entries are ignored while preserving letter case. In subaward mode, filters by prime award identifier.',
+      'Filter by whole award identifiers (contract PIID, grant FAIN, or assistance URI). Each term is an exact, case-sensitive match. Any listed term can match. Blanks are ignored and surrounding whitespace is trimmed. PIID and Defense assistance layouts also include uppercase and compact uppercase variants alongside the original. In subaward mode, matches prime identifiers or subaward numbers. Some subaward numbers match only in lowercase even when displayed in uppercase.',
     ),
 };
 
 /** Trims award IDs and drops blank entries while preserving letter case; returns undefined when none remain. */
 function normalizeAwardIds(ids: readonly string[] | undefined): string[] | undefined {
   if (!ids?.length) return undefined;
-  const normalized = ids.map((id) => id.trim()).filter(Boolean);
-  return normalized.length ? normalized : undefined;
+  const normalized = new Set<string>();
+  for (const id of ids) {
+    const value = id.trim();
+    if (value) for (const variant of awardIdVariants(value)) normalized.add(variant);
+  }
+  return normalized.size ? [...normalized] : undefined;
 }
 
 const MULTI_KEYWORD_ERROR =
@@ -388,7 +414,7 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
           .optional(),
       )
       .describe(
-        'Full-text search across award descriptions, recipient names, and place names; effective keywords need at least three characters without trimming; blank (empty or whitespace-only) is unset.',
+        'Full-text search across award descriptions, recipient names, and place names. Includes spelling variants and uppercase and compact uppercase forms of whole dashed PIIDs and Defense assistance numbers. Effective keywords need at least three characters without trimming. Blank (empty or whitespace-only) is unset.',
       ),
     ...AWARD_IDS_FIELD,
     award_type_codes: defaultAwardTypeCodesField(
@@ -399,7 +425,7 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
       .string()
       .optional()
       .describe(
-        'Filter by recipient name, UEI, or DUNS text (partial match); matches the sub-awardee in subaward mode. A blank string is unset. This endpoint has no recipient_id filter — use usaspending_search_recipients to look up a recipient by name.',
+        'Filter by recipient name, UEI, or DUNS text (partial match). Includes name variants for punctuation, accents and repeated spaces. Matches the sub-awardee in subaward mode. A blank string is unset. This endpoint has no recipient_id filter — use usaspending_search_recipients to look up a recipient by name.',
       ),
     naics_codes: z
       .array(z.string())
@@ -410,8 +436,12 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
     ...CODE_FILTER_FIELDS,
     ...AWARD_SCOPE_FILTER_FIELDS,
     ...CONTRACT_FILTER_FIELDS,
+    ...AMOUNT_FIELDS,
     time_period: z
       .object({
+        date_type: AWARD_DATE_TYPE.describe(
+          'action_date tests the latest action, new_awards_only narrows the default to awards signed in range, and last_modified_date tests when the record changed. Requires at least one date bound. Subawards support action_date and last_modified_date only.',
+        ),
         start_date: blankableIsoDate(
           'Start date in ISO 8601 format (YYYY-MM-DD); earliest valid: 2007-10-01. Blank ("") leaves the start open, filled with 2007-10-01.',
         ),
@@ -422,14 +452,14 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
       .strict()
       .optional()
       .describe(
-        "Filter awards by date range (action date). Omit both bounds or leave both blank to query USAspending's available coverage without a date filter. One blank end is filled and named in the notice.",
+        "By default, select awards signed by the end with a latest action on or after the start. Subawards default to their own action dates. Omit the range or leave both bounds blank to query USAspending's available coverage without a date filter. One blank end is filled and named in the notice.",
       ),
     location_filter: LocationFilterSchema,
     sort: z
       .enum(SEARCH_SORTS)
       .optional()
       .describe(
-        `Sort field for results. Subaward sorts (default Sub-Award Amount): ${SUBAWARD_SORTS.join(', ')}. Prime loans sort by Loan Value, Subsidy Cost, Issued Date, Recipient Name, or Awarding Agency, defaulting to Loan Value. Other prime groups sort by Award Amount, Total Outlays, Start Date, End Date, Recipient Name, or Awarding Agency, defaulting to Award Amount. IDVs do not support End Date.`,
+        `Sort field for results. Subaward sorts (default Sub-Award Amount): ${SUBAWARD_SORTS.join(', ')}. Prime loans sort by Loan Value, Subsidy Cost, Issued Date, Recipient Name, or Awarding Agency, defaulting to Loan Value. Other prime groups sort by Award Amount, Total Outlays, Start Date, End Date, Recipient Name, or Awarding Agency, defaulting to Award Amount. IDVs do not support End Date. All prime groups also support ${INFRASTRUCTURE_FIELDS.join(' or ')} when def_codes includes any of ${INFRASTRUCTURE_CODES.join(', ')}, and ${COVID_FIELDS.join(' or ')} for ${COVID_CODES.join(', ')}.`,
       ),
     order: z.enum(['asc', 'desc']).default('desc').describe('Sort direction'),
     limit: LIMIT.schema.describe('Awards per page. Default 10, at most 100 per call.'),
@@ -454,6 +484,8 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
           .optional()
           .describe('Same as the top-level keyword, as a list of terms.'),
         ...nestedTwins(AWARD_IDS_FIELD),
+        ...nestedTwins(AMOUNT_FIELDS),
+        date_type: AWARD_DATE_TYPE.describe('Same as the top-level time_period.date_type.'),
         award_type_codes: awardTypeCodesField('Same as the top-level award_type_codes.'),
         ...nestedTwins(AGENCY_FILTER_FIELDS),
         recipient_name: z.string().optional().describe('Same as the top-level recipient_name.'),
@@ -507,6 +539,30 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
               .optional()
               .describe('Award amount in USD. For IDVs, covers the IDV record itself.'),
             total_outlays: z.number().optional().describe('Total outlays in USD'),
+            infrastructure_obligations: z
+              .number()
+              .optional()
+              .describe(
+                'Agency account obligations in USD for selected infrastructure DEF codes. Can exceed the award amount.',
+              ),
+            infrastructure_outlays: z
+              .number()
+              .optional()
+              .describe(
+                'Agency account outlays in USD for selected infrastructure DEF codes. Can exceed the award amount.',
+              ),
+            covid19_obligations: z
+              .number()
+              .optional()
+              .describe(
+                'Agency account obligations in USD for selected COVID-19 DEF codes. Can exceed the award amount.',
+              ),
+            covid19_outlays: z
+              .number()
+              .optional()
+              .describe(
+                'Agency account outlays in USD for selected COVID-19 DEF codes. Can exceed the award amount.',
+              ),
             loan_value: z
               .number()
               .optional()
@@ -534,7 +590,18 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
             award_type: z.string().optional().describe('Award type description'),
             start_date: z.string().optional().describe('Award start date (YYYY-MM-DD)'),
             end_date: z.string().optional().describe('Award end date (YYYY-MM-DD)'),
-            description: z.string().optional().describe('Award description'),
+            last_modified_date: z
+              .string()
+              .optional()
+              .describe('Reported prime award record modification date (YYYY-MM-DD)'),
+            last_date_to_order: z
+              .string()
+              .optional()
+              .describe('Last date to place orders under the IDV (YYYY-MM-DD)'),
+            description: z
+              .string()
+              .optional()
+              .describe('Prime award or subaward description, according to search mode'),
             funding_agency: z.string().optional().describe('Name of the funding agency'),
             place_of_performance: z
               .object({
@@ -626,7 +693,7 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
     applied_award_ids: z
       .string()
       .optional()
-      .describe('Award IDs sent, comma-separated (case-preserved)'),
+      .describe('Award IDs sent, including literal terms and any added variants, comma-separated'),
     ...AWARD_SCOPE_FILTER_ENRICHMENT,
     applied_award_type_codes: z.string().describe('Award type codes sent, comma-separated'),
     ...AGENCY_FILTER_ENRICHMENT,
@@ -657,6 +724,7 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
       .string()
       .optional()
       .describe('Recipient location sent, as normalized (e.g. country=USA, state=WA)'),
+    ...RANGE_ENRICHMENT,
     applied_time_period_start: z
       .string()
       .optional()
@@ -754,9 +822,18 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
         'Provide both last_record_sort_value and last_record_unique_id from a prior page_metadata, or omit both to use page-number pagination.',
     },
     {
+      reason: 'api_rejected',
+      code: JsonRpcErrorCode.InvalidParams,
+      when: 'USAspending explains why it rejected the request.',
+      retryable: false,
+      thrownBy: 'service',
+      recovery:
+        'Correct the value named in the USAspending error before retrying. Check supported codes with usaspending_autocomplete_filters. If access was denied, ask the server operator to check access.',
+    },
+    {
       reason: 'api_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'USAspending.gov API is unreachable or returns an error.',
+      when: 'USAspending.gov is unreachable or returned a server error or unreadable response.',
       retryable: true,
       thrownBy: 'service',
       recovery: 'The API may be temporarily down. Retry the request after a few seconds.',
@@ -786,6 +863,27 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
         'Re-request with a start date of 2007-10-01 or later. For award data back to 2000-10-01, use the Custom Award Download feature on usaspending.gov or the bulk_download API endpoints.',
     },
     {
+      reason: 'date_type_requires_range',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'A date_type was specified without any effective date bound.',
+      retryable: false,
+      recovery: 'Supply a start or end date, or omit date_type.',
+    },
+    {
+      reason: 'award_amount_range_inverted',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The effective award_amount_min exceeds award_amount_max.',
+      retryable: false,
+      recovery: 'Set award_amount_min at or below award_amount_max, or omit one bound.',
+    },
+    {
+      reason: 'subaward_date_type_unsupported',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'A subaward request used new_awards_only.',
+      retryable: false,
+      recovery: 'Use action_date, omit date_type, or set subawards to false.',
+    },
+    {
       reason: 'date_range_inverted',
       code: JsonRpcErrorCode.ValidationError,
       when: 'Both ends of the date range were supplied and the start date falls after the end date.',
@@ -803,7 +901,7 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
     {
       reason: 'unsupported_sort',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The sort value is not one the award type group supports.',
+      when: 'The sort is unavailable for the search mode, award type group or selected DEF codes.',
       retryable: false,
       recovery:
         'Re-request with one of the sorts the error lists for this award type group, or omit sort to use the group default (Loan Value for loans, Award Amount otherwise).',
@@ -988,6 +1086,16 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
     if (beforeFloor) {
       throw ctx.fail('date_before_earliest', beforeFloor);
     }
+    const ranges = {
+      date_type: f?.date_type ?? input.time_period?.date_type,
+      award_amount_min: f?.award_amount_min ?? input.award_amount_min,
+      award_amount_max: f?.award_amount_max ?? input.award_amount_max,
+    };
+    const invalid = rangeError(ranges, timePeriod);
+    if (invalid) throw ctx.fail(invalid.reason, invalid.message);
+    if (input.subawards && ranges.date_type === 'new_awards_only') {
+      throw ctx.fail('subaward_date_type_unsupported', 'new_awards_only cannot filter subawards.');
+    }
 
     /**
      * Code filters merge like the rest, nested winning per field; PSC and DEF codes
@@ -1056,6 +1164,8 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
       const hasOtherFilters = Boolean(
         keywords?.length ||
           awardIds?.length ||
+          ranges.award_amount_min !== undefined ||
+          ranges.award_amount_max !== undefined ||
           scope.federal_accounts ||
           scope.recipient_types ||
           scope.recipient_name ||
@@ -1076,6 +1186,10 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
       const hintParts = [
         `Prime award search takes one group per call. Search each separately: ${split}.`,
       ];
+      for (const { name, codes } of groups) {
+        const remaining = remainingCodesNotice(name, codes);
+        if (remaining) hintParts.push(remaining);
+      }
       if (hasOtherFilters) {
         hintParts.push(
           'A search of one group also reports matches_by_group, the match count in every group, when that count loads in time.',
@@ -1110,13 +1224,19 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
         },
       );
     }
-    const primeSort = PRIME_SORTS.find((choice) => choice === sort);
-    if (!input.subawards && (!primeSort || (group && !group.sorts.includes(primeSort)))) {
+    const infrastructure = codes.def_codes?.some((code) => INFRASTRUCTURE_CODES.includes(code));
+    const covid = codes.def_codes?.some((code) => COVID_CODES.includes(code));
+    const shareFields = [
+      ...(infrastructure ? INFRASTRUCTURE_FIELDS : []),
+      ...(covid ? COVID_FIELDS : []),
+    ];
+    const supported = [...(group?.sorts ?? PRIME_SORTS), ...shareFields];
+    if (!input.subawards && !supported.some((choice) => choice === sort)) {
       throw ctx.fail(
         'unsupported_sort',
         group
-          ? `Sort "${sort}" is not available for ${group.label} (award_type_codes ${awardTypeCodes.join(', ')}). Supported sorts for ${group.label}: ${group.sorts.join(', ')}.`
-          : `Sort "${sort}" is available only in subaward mode.`,
+          ? `Sort "${sort}" is not available for ${group.label} (award_type_codes ${awardTypeCodes.join(', ')}). Supported sorts for ${group.label}: ${supported.join(', ')}.`
+          : `Sort "${sort}" is unavailable with these filters. Omit sort to use Award Amount.`,
       );
     }
 
@@ -1149,15 +1269,13 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
         ? await resolveAgencyFilters(svc, names, ctx)
         : { names, notices: [] };
     applyAgencyFilters(filters, agencies.names);
-    applyAwardScope(filters, scope);
+    const variantNotice = applyAwardScope(filters, scope, effective);
     if (naicsCodes?.length) {
       filters.naics_codes = { require: naicsCodes };
     }
     applyCodeFilters(filters, codes);
     applyContractFilters(filters, contractCodes);
-    if (timePeriod) {
-      filters.time_period = [{ start_date: timePeriod.start_date, end_date: timePeriod.end_date }];
-    }
+    applyRanges(filters, timePeriod, ranges);
     applyLocationFilters(filters, locations);
 
     const filterEcho = {
@@ -1170,12 +1288,7 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
       ...codeFilterEcho(codes),
       ...contractFilterEcho(contractCodes),
       ...locationFilterEcho(locations),
-      ...(timePeriod
-        ? {
-            applied_time_period_start: timePeriod.start_date,
-            applied_time_period_end: timePeriod.end_date,
-          }
-        : {}),
+      ...rangeEcho(ranges, timePeriod),
     };
     const dateNotice = timePeriod
       ? filledBoundNotice(timePeriod, filledFields)
@@ -1232,12 +1345,14 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
       const notices = [
         clampNotice,
         ...agencies.notices,
+        variantNotice,
         subawardRecipientTypesNotice(true, scope.recipient_types),
         continuation.guidance,
         dateNotice,
       ];
       if (results.length === 0) {
         notices.push(
+          amountNotice(ranges),
           emptyPageNotice(page, limit, total, `No subawards match ${describeFilters()}.`),
         );
       }
@@ -1251,10 +1366,13 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
     }
 
     const countDeadlineAt = Date.now() + COUNT_DEADLINE_MS;
+    const fields = [...AWARD_SEARCH_FIELDS, ...shareFields];
+    if (isLoan) fields.push(...LOAN_FIELDS);
+    if (groupName === 'idvs') fields.push('Last Date to Order');
     const searchRequest = svc.searchAwards(
       {
         filters,
-        fields: isLoan ? [...AWARD_SEARCH_FIELDS, ...LOAN_FIELDS] : AWARD_SEARCH_FIELDS,
+        fields,
         sort,
         order: input.order,
         limit,
@@ -1328,6 +1446,18 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
       ...(r['Recipient UEI'] ? { uei: r['Recipient UEI'] } : {}),
       ...(typeof r['Award Amount'] === 'number' ? { award_amount: r['Award Amount'] } : {}),
       ...(typeof r['Total Outlays'] === 'number' ? { total_outlays: r['Total Outlays'] } : {}),
+      ...(infrastructure && typeof r['Infrastructure Obligations'] === 'number'
+        ? { infrastructure_obligations: r['Infrastructure Obligations'] }
+        : {}),
+      ...(infrastructure && typeof r['Infrastructure Outlays'] === 'number'
+        ? { infrastructure_outlays: r['Infrastructure Outlays'] }
+        : {}),
+      ...(covid && typeof r['COVID-19 Obligations'] === 'number'
+        ? { covid19_obligations: r['COVID-19 Obligations'] }
+        : {}),
+      ...(covid && typeof r['COVID-19 Outlays'] === 'number'
+        ? { covid19_outlays: r['COVID-19 Outlays'] }
+        : {}),
       ...(typeof r['Loan Value'] === 'number' ? { loan_value: r['Loan Value'] } : {}),
       ...(typeof r['Subsidy Cost'] === 'number' ? { subsidy_cost: r['Subsidy Cost'] } : {}),
       ...(r['Issued Date'] ? { issued_date: String(r['Issued Date']) } : {}),
@@ -1341,6 +1471,12 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
         : {}),
       ...(r['Start Date'] ? { start_date: String(r['Start Date']) } : {}),
       ...(r['End Date'] ? { end_date: String(r['End Date']) } : {}),
+      ...(r['Last Modified Date']
+        ? { last_modified_date: r['Last Modified Date'].slice(0, 10) }
+        : {}),
+      ...(groupName === 'idvs' && r['Last Date to Order']
+        ? { last_date_to_order: r['Last Date to Order'].slice(0, 10) }
+        : {}),
       ...(r.Description ? { description: String(r.Description) } : {}),
       ...(r['Funding Agency'] ? { funding_agency: String(r['Funding Agency']) } : {}),
       ...(r['Primary Place of Performance']?.city_name ||
@@ -1408,7 +1544,7 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
 
     // enrich.notice is last-wins, and enrich.truncated writes the notice too, so
     // every notice source joins into one string written at the end.
-    const notices: (string | undefined)[] = [clampNotice, ...agencies.notices];
+    const notices: (string | undefined)[] = [clampNotice, ...agencies.notices, variantNotice];
 
     /**
      * The truncated/shown/cap disclosure needs evidence that rows exist past this
@@ -1427,6 +1563,7 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
     notices.push(dateNotice);
 
     if (results.length === 0) {
+      notices.push(amountNotice(ranges));
       const agencyParts = describeAgencyFilters(agencies.names);
       const filterText = describeFilters();
       notices.push(
@@ -1440,7 +1577,12 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
         if (agencyParts.length) notices.push(`Agency filters: ${agencyParts.join(', ')}.`);
       }
     }
-    if (groupName && matchesByGroup) notices.push(otherGroupsNotice(groupName, matchesByGroup));
+    if (groupName && matchesByGroup) {
+      if (total !== undefined && matchesByGroup[groupName] > total) {
+        notices.push(remainingCodesNotice(groupName, awardTypeCodes));
+      }
+      notices.push(otherGroupsNotice(groupName, matchesByGroup));
+    }
     if (unavailable.length > 0) {
       ctx.enrich({ unavailable_sections: unavailable });
       notices.push(unavailableNotice(unavailable));
@@ -1494,11 +1636,25 @@ export const searchAwardsTool = tool('usaspending_search_awards', {
         lines.push(`**Amount:** ${formatCurrency(r.award_amount)}`);
       if (typeof r.total_outlays === 'number')
         lines.push(`**Outlays:** ${formatCurrency(r.total_outlays)}`);
+      if (r.infrastructure_obligations !== undefined)
+        lines.push(
+          `**Infrastructure Obligations:** ${formatCurrency(r.infrastructure_obligations)}`,
+        );
+      if (r.infrastructure_outlays !== undefined)
+        lines.push(`**Infrastructure Outlays:** ${formatCurrency(r.infrastructure_outlays)}`);
+      if (r.covid19_obligations !== undefined)
+        lines.push(`**COVID-19 Obligations:** ${formatCurrency(r.covid19_obligations)}`);
+      if (r.covid19_outlays !== undefined)
+        lines.push(`**COVID-19 Outlays:** ${formatCurrency(r.covid19_outlays)}`);
       if (typeof r.loan_value === 'number')
         lines.push(`**Loan Value:** ${formatCurrency(r.loan_value)}`);
       if (typeof r.subsidy_cost === 'number')
         lines.push(`**Subsidy Cost:** ${formatCurrency(r.subsidy_cost)}`);
       if (r.issued_date) lines.push(`**Issued:** ${escapeMarkdownInline(r.issued_date)}`);
+      if (r.last_modified_date)
+        lines.push(`**Last modified:** ${escapeMarkdownInline(r.last_modified_date)}`);
+      if (r.last_date_to_order)
+        lines.push(`**Last date to order:** ${escapeMarkdownInline(r.last_date_to_order)}`);
       if (r.award_type) lines.push(`**Type:** ${escapeMarkdownInline(r.award_type)}`);
       if (r.awarding_agency)
         lines.push(

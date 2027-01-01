@@ -4,6 +4,7 @@
  */
 
 import { z } from '@cyanheads/mcp-ts-core';
+import { textVariants } from './text-variants.js';
 
 /** Keys of USAspending's BUSINESS_CATEGORIES_LOOKUP_DICT, including its stored spellings. */
 const RECIPIENT_TYPES = [
@@ -129,7 +130,7 @@ export const ANALYTICS_RECIPIENT_NAME_FIELD = z
   .string()
   .optional()
   .describe(
-    'Filter by recipient name, UEI, or DUNS text, like recipient_name on usaspending_search_awards. A blank string is unset. Combined with recipient_id in prime analytics, both must match.',
+    'Filter by recipient name, UEI, or DUNS text, like recipient_name on usaspending_search_awards. Search includes alternate spellings for quotes, dashes, accents and repeated spaces. A blank string is unset. Combined with recipient_id in prime analytics, both must match.',
   );
 
 /** The applied values, mirrored onto both response surfaces by enrichment. */
@@ -186,8 +187,12 @@ export function resolveAwardScope(
   };
 }
 
-/** Map the effective values to the upstream request keys. */
-export function applyAwardScope(filters: Record<string, unknown>, scope: AwardScope): void {
+/** Map the effective values and disclose variants alongside the original recipient echo. */
+export function applyAwardScope(
+  filters: Record<string, unknown>,
+  scope: AwardScope,
+  effective: { keywordNotice?: string },
+): string | undefined {
   if (scope.federal_accounts) {
     filters.treasury_account_components = scope.federal_accounts.map((code) => ({
       aid: code.slice(0, 3),
@@ -195,7 +200,11 @@ export function applyAwardScope(filters: Record<string, unknown>, scope: AwardSc
     }));
   }
   if (scope.recipient_types) filters.recipient_type_names = scope.recipient_types;
-  if (scope.recipient_name) filters.recipient_search_text = [scope.recipient_name];
+  const names = scope.recipient_name && textVariants(scope.recipient_name);
+  if (names) filters.recipient_search_text = names;
+  if (!names || names.length === 1) return effective.keywordNotice;
+  const notice = `Also searched recipient_name for ${JSON.stringify(names.slice(1))}.`;
+  return effective.keywordNotice ? `${effective.keywordNotice} ${notice}` : notice;
 }
 
 /** Echo the scope that was sent. */

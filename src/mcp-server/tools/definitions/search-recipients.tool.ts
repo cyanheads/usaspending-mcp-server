@@ -10,6 +10,7 @@ import { getUSASpendingService } from '@/services/usaspending/usaspending-servic
 import { countLimit, LimitClampSchema, limitClampTrailer } from './count-limit.js';
 import { formatCurrency } from './formatting.js';
 import { emptyPageNotice, formatPaginationLine } from './pagination.js';
+import { lookupSpelling, spellingDeadline, textVariants } from './text-variants.js';
 
 /** The `recipient/` page maximum; a full 1,000-row page measures about 170–200 KB per surface. */
 const LIMIT = countLimit({ tool: 'usaspending_search_recipients', default: 10, cap: 1000 });
@@ -25,7 +26,7 @@ export const searchRecipientsTool = tool('usaspending_search_recipients', {
       .string()
       .min(1)
       .describe(
-        'Name, UEI, DUNS, or keyword to search for — partial matches are supported. Surrounding whitespace is trimmed; blank text applies no keyword filter and is disclosed.',
+        'Name, UEI, DUNS, or keyword to search for — partial matches are supported. Surrounding whitespace is trimmed; blank text applies no keyword filter and is disclosed. A confirmed zero triggers alternate spellings for punctuation, accents and repeated spaces.',
       ),
     award_type: z
       .enum(['contracts', 'grants', 'direct_payments', 'loans', 'other_financial_assistance'])
@@ -106,7 +107,7 @@ export const searchRecipientsTool = tool('usaspending_search_recipients', {
       .string()
       .optional()
       .describe(
-        'A reduced limit, blank-keyword disclosure, and pagination recovery. An empty page is distinguished from a known zero total; absent when no notice applies.',
+        'A reduced limit, blank-keyword disclosure, alternate spellings searched and pagination recovery. An empty page is distinguished from a known zero total; absent when no notice applies.',
       ),
   },
 
@@ -117,9 +118,18 @@ export const searchRecipientsTool = tool('usaspending_search_recipients', {
 
   errors: [
     {
+      reason: 'api_rejected',
+      code: JsonRpcErrorCode.InvalidParams,
+      when: 'USAspending explains why it rejected the request.',
+      retryable: false,
+      thrownBy: 'service',
+      recovery:
+        'Correct the value named in the USAspending error before retrying. If access was denied, ask the server operator to check access.',
+    },
+    {
       reason: 'api_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'USAspending.gov API is unreachable or returns an error.',
+      when: 'USAspending.gov is unreachable or returned a server error or unreadable response.',
       retryable: true,
       thrownBy: 'service',
       recovery: 'The API may be temporarily down. Retry the request after a few seconds.',
@@ -143,13 +153,24 @@ export const searchRecipientsTool = tool('usaspending_search_recipients', {
     const limit = LIMIT.apply(ctx, 'limit', input.limit);
     const svc = getUSASpendingService();
     const keyword = input.keyword.trim();
-    const data = await svc.searchRecipients(
-      {
-        ...(keyword ? { keyword } : {}),
-        ...(input.award_type !== undefined ? { award_type: input.award_type } : {}),
-        limit: limit.applied,
-        page: input.page,
-      },
+    const terms = textVariants(keyword);
+    const deadline = spellingDeadline(svc, terms);
+    const notices = limit.notice ? [limit.notice] : [];
+    const data = await lookupSpelling(
+      terms,
+      (term) =>
+        svc.searchRecipients(
+          {
+            ...(term ? { keyword: term } : {}),
+            ...(input.award_type !== undefined ? { award_type: input.award_type } : {}),
+            limit: limit.applied,
+            page: input.page,
+          },
+          ctx,
+          ...deadline,
+        ),
+      (page) => page.page_metadata?.total === 0 && page.results?.length === 0,
+      notices,
       ctx,
     );
 
@@ -176,7 +197,6 @@ export const searchRecipientsTool = tool('usaspending_search_recipients', {
     ctx.enrich({ recipient_count: results.length, page: currentPage, has_next: hasNext });
     if (total !== undefined) ctx.enrich.total(total);
 
-    const notices = limit.notice ? [limit.notice] : [];
     if (!keyword)
       notices.push(
         'No keyword filter was applied because keyword was blank after trimming; any award_type filter still applies.',

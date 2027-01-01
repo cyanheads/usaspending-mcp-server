@@ -338,8 +338,11 @@ describe('disasterSpendingTool through the real service', () => {
    */
   describe('upstream error bodies', () => {
     const errorOf = (result: Awaited<ReturnType<typeof runToolContract>>) =>
-      (result.structuredContent as { error: { message: string; data: Record<string, unknown> } })
-        .error;
+      (
+        result.structuredContent as {
+          error: { code: number; message: string; data: Record<string, unknown> };
+        }
+      ).error;
 
     it('keeps a 4xx body off both surfaces while its detail reaches the message', async () => {
       http.route({
@@ -360,7 +363,18 @@ describe('disasterSpendingTool through the real service', () => {
       expect(error.message).toBe(
         'USAspending rejected GET disaster/overview/ (HTTP 400): Disaster overview is unavailable',
       );
-      expect(error.data).toMatchObject({ status: 400, errorSource: 'FetchHttpError' });
+      expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+      expect(error.data).toMatchObject({
+        status: 400,
+        errorSource: 'FetchHttpError',
+        reason: 'api_rejected',
+        retryable: false,
+        recovery: { hint: expect.stringContaining('usaspending_autocomplete_filters') },
+      });
+      const rendered = markdownText(textOf(result));
+      expect(rendered).toContain('Recovery: Correct');
+      expect(rendered).toContain('usaspending_autocomplete_filters');
+      expect(rendered).toContain('reason api_rejected');
       expect(error.data).not.toHaveProperty('body');
       expect(error.data).not.toHaveProperty('responseBody');
       expect(markdownText(textOf(result))).toContain('Disaster overview is unavailable');

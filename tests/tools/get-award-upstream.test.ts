@@ -104,6 +104,44 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+describe('reported modification date and solicitation', () => {
+  it.each([
+    [IDV, '2026-10-06', '47QSMD20R0001'],
+    [CONTRACT, '2026-04-20', undefined],
+    [LOAN, '2025-10-06', undefined],
+    [GRANT, '2025-05-05', undefined],
+  ] as const)(
+    'maps the record for %s independently of its parent',
+    async (id, date, solicitation) => {
+      const { structured, text } = await run({
+        ...fixture(id),
+        parent_award: { solicitation_id: 'PARENT-ONLY' },
+      });
+      expect(structured.last_modified_date).toBe(date);
+      expect(text).toContain(date);
+      if (solicitation) {
+        expect(structured.solicitation_id).toBe(solicitation);
+        expect(text).toContain(solicitation);
+      } else {
+        expect(structured).not.toHaveProperty('solicitation_id');
+        expect(text).not.toContain('Solicitation ID:');
+      }
+      expect(text).not.toContain('PARENT-ONLY');
+    },
+  );
+
+  it('uses the latest contract transaction and omits an absent period', async () => {
+    const { structured, text } = await run({
+      generated_unique_award_id: 'CONT_AWD_N0002417C2117_9700_-NONE-_-NONE-',
+      category: 'contract',
+      latest_transaction_contract_data: { solicitation_identifier: 'N0002416R2117' },
+    });
+    expect(structured.solicitation_id).toBe('N0002416R2117');
+    expect(text).toContain('N0002416R2117');
+    expect(structured).not.toHaveProperty('last_modified_date');
+  });
+});
+
 describe('IDV order amounts through the real service', () => {
   const textOf = (result: Awaited<ReturnType<typeof runToolContract>>) =>
     result.content.map((block) => ('text' in block ? block.text : '')).join('\n');

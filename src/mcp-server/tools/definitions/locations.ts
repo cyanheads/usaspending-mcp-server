@@ -198,7 +198,7 @@ function locationObject(describe: (field: CodeField) => string) {
 export const LocationFilterSchema = locationObject(
   (field) => CODE_FIELD_DESCRIPTIONS[field],
 ).describe(
-  'Filter by place of performance. Resolve state, county, or district codes with usaspending_autocomplete_filters type=location. Blank fields are ignored, and an all-blank object is no location filter. The location sent is echoed as applied_location.',
+  'Filter by place of performance. Resolve country, state, county, or district codes with usaspending_autocomplete_filters type=location. Blank fields are ignored, and an all-blank object is no location filter. The location sent is echoed as applied_location.',
 );
 
 /**

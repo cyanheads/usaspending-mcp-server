@@ -21,8 +21,11 @@ import {
 } from '@cyanheads/mcp-ts-core/utils';
 import type { ServerConfig } from '@/config/server-config.js';
 import { IdvAmountsSchema } from './idv-amounts.js';
+import { spendingReport, submissionPeriods } from './spending-explorer.js';
+import { transactionFields, transactionPage } from './transaction-search.js';
 import type {
   DisasterBreakdownRequest,
+  DisasterSpendingType,
   RawAgencyAutocomplete,
   RawAgencyDetail,
   RawAgencyEntry,
@@ -182,7 +185,7 @@ const ERROR_BODY_HEAD_SHARE = 0.4;
 const DETAIL_MESSAGE_CAP = 500;
 
 /** Contract reasons every tool declares for upstream failures the service classifies. */
-type UpstreamFailureReason = 'api_timeout' | 'api_unavailable';
+type UpstreamFailureReason = 'api_rejected' | 'api_timeout' | 'api_unavailable';
 
 /**
  * The `data` fields that turn a service-classified upstream failure into the
@@ -232,8 +235,8 @@ function extractDetail(body: unknown): string | undefined {
  * - `ServiceUnavailable` (5xx, network failure, HTML or invalid-JSON body) →
  *   `api_unavailable`. A 501 keeps the framework's `retryable: false`.
  * - 4xx with a JSON `detail` (or, lacking one, a string `message`) → that
- *   text, capped, replaces the status-line message. The code and every `data`
- *   field are kept.
+ *   text, capped, replaces the status-line message. A rejection gets the
+ *   calling tool's correction hint. Throttling retains its wait guidance.
  *
  * Status-mapped errors had their body read at {@link ERROR_BODY_READ_BYTES};
  * the rebuilt `data.body` is bounded back to the usual capture so the failure
@@ -269,7 +272,9 @@ function classifyUpstreamError(err: unknown, operation: string): unknown {
   if (typeof status === 'number' && status >= 400 && status < 500 && detail) {
     const capped =
       detail.length > DETAIL_MESSAGE_CAP ? `${detail.slice(0, DETAIL_MESSAGE_CAP - 1)}…` : detail;
-    return rebuild(`USAspending rejected ${operation} (HTTP ${status}): ${capped}`, data);
+    const message = `USAspending rejected ${operation} (HTTP ${status}): ${capped}`;
+    if (err.code === JsonRpcErrorCode.RateLimited) return rebuild(message, data);
+    return rebuild(message, { ...data, ...upstreamFailure('api_rejected', false) });
   }
   return data === err.data ? err : rebuild(err.message, data);
 }
@@ -298,6 +303,19 @@ const SubawardSearchResponseSchema = z.object({
     z.object({
       'Sub-Award ID': z.string().nullish(),
       'Sub-Awardee Name': z.string().nullish(),
+      'Sub-Recipient UEI': z.string().nullish(),
+      sub_award_recipient_id: z.string().nullish(),
+      'Sub-Award Description': z.string().nullish(),
+      'Sub-Recipient Location': z
+        .object({
+          city_name: z.string().nullish(),
+          state_code: z.string().nullish(),
+          location_country_code: z.string().nullish(),
+        })
+        .nullish(),
+      NAICS: z.object({ code: z.string().nullish() }).nullish(),
+      PSC: z.object({ code: z.string().nullish() }).nullish(),
+      'Assistance Listing': z.object({ cfda_number: z.string().nullish() }).nullish(),
       'Sub-Award Amount': z.number().nullish(),
       'Sub-Award Date': z.string().nullish(),
       'Prime Award ID': z.string().nullish(),
@@ -654,6 +672,51 @@ export class USASpendingService {
     return parsed.data.results;
   }
 
+  /** Search individual actions across awards. The transaction index accepts mixed award groups. */
+  async searchTransactions(
+    params: {
+      filters: Record<string, unknown>;
+      page: number;
+      limit: number;
+      sort: string;
+      order: string;
+    },
+    ctx: Context,
+    deadlineAt: number,
+  ) {
+    const data = await this.post<unknown>(
+      'search/spending_by_transaction/',
+      { ...params, fields: transactionFields },
+      ctx,
+      deadlineAt,
+    );
+    return transactionPage(data);
+  }
+
+  /** Each action occurs in one group. Never infer zero from a missing bucket. */
+  async countTransactions(
+    filters: Record<string, unknown>,
+    ctx: Context,
+    deadlineAt: number,
+    cut: AbortSignal,
+  ) {
+    const raw = await this.post<unknown>(
+      'search/spending_by_transaction_count/',
+      { filters },
+      ctx,
+      deadlineAt,
+      0,
+      cut,
+    );
+    const parsed = AwardCountResponseSchema.safeParse(raw);
+    if (!parsed.success)
+      throw serviceUnavailable(
+        'USAspending returned an incomplete transaction count.',
+        upstreamFailure('api_unavailable', false),
+      );
+    return Object.values(parsed.data.results).reduce((sum, n) => sum + n, 0);
+  }
+
   // --- Award detail ---
 
   async getAward(awardId: string, ctx: Context): Promise<RawAwardDetail | undefined> {
@@ -743,9 +806,10 @@ export class USASpendingService {
       page?: number;
     },
     ctx: Context,
+    deadlineAt?: number,
   ): Promise<RawRecipientSearchResponse> {
     ctx.log.debug('searchRecipients', { keyword: params.keyword, page: params.page });
-    return this.post<RawRecipientSearchResponse>('recipient/', params, ctx);
+    return this.post<RawRecipientSearchResponse>('recipient/', params, ctx, deadlineAt);
   }
 
   /**
@@ -913,6 +977,7 @@ export class USASpendingService {
     body: {
       scope: string;
       geo_layer: string;
+      spending_level?: 'transactions' | 'awards';
       filters: Record<string, unknown>;
       subawards?: boolean;
     },
@@ -925,6 +990,7 @@ export class USASpendingService {
   spendingByCategory(
     category: string,
     body: {
+      spending_level?: 'transactions' | 'awards' | 'award_financial';
       filters: Record<string, unknown>;
       limit: number;
       page: number;
@@ -1003,19 +1069,16 @@ export class USASpendingService {
   }
 
   async getDisasterByAgency(
-    spendingType: 'award' | 'total',
+    spendingType: DisasterSpendingType,
     body: DisasterBreakdownRequest,
     ctx: Context,
     deadlineAt = this.disasterDeadline(),
   ): Promise<RawDisasterBreakdownResponse> {
     ctx.log.debug('getDisasterByAgency', { spendingType });
-    if (spendingType !== 'award' || body.filter?.award_type_codes?.length) {
-      return this.post(
-        'disaster/agency/spending/',
-        { ...body, spending_type: spendingType },
-        ctx,
-        deadlineAt,
-      );
+    const path = spendingType === 'loans' ? 'disaster/agency/loans/' : 'disaster/agency/spending/';
+    const request = spendingType === 'loans' ? body : { ...body, spending_type: spendingType };
+    if (spendingType === 'total' || body.filter?.award_type_codes?.length) {
+      return this.post(path, request, ctx, deadlineAt);
     }
     /** The FABA backend slices before sorting. Collect its complete set before selecting a ranked page. */
     const pagination = body.pagination;
@@ -1024,12 +1087,8 @@ export class USASpendingService {
     const messages = new Set<string>();
     for (let page = 1; ; page++) {
       const data = await this.post<RawDisasterBreakdownResponse>(
-        'disaster/agency/spending/',
-        {
-          ...body,
-          spending_type: spendingType,
-          pagination: { page, limit: 100, sort: 'obligation', order: 'desc' },
-        },
+        path,
+        { ...request, pagination: { ...pagination, page, limit: 100 } },
         ctx,
         deadlineAt,
       );
@@ -1041,7 +1100,7 @@ export class USASpendingService {
     const compare = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
     rows.sort(
       (a, b) =>
-        (b.obligation ?? -Infinity) - (a.obligation ?? -Infinity) ||
+        (b[pagination.sort] ?? -Infinity) - (a[pagination.sort] ?? -Infinity) ||
         compare(a.code ?? '', b.code ?? '') ||
         compare(String(a.id ?? ''), String(b.id ?? '')),
     );
@@ -1060,21 +1119,25 @@ export class USASpendingService {
   }
 
   getDisasterByCfda(
+    spendingType: DisasterSpendingType,
     body: Record<string, unknown>,
     ctx: Context,
     deadlineAt?: number,
   ): Promise<RawDisasterBreakdownResponse> {
-    ctx.log.debug('getDisasterByCfda');
-    return this.post('disaster/cfda/spending/', body, ctx, deadlineAt);
+    ctx.log.debug('getDisasterByCfda', { spendingType });
+    const path = spendingType === 'loans' ? 'disaster/cfda/loans/' : 'disaster/cfda/spending/';
+    return this.post(path, body, ctx, deadlineAt);
   }
 
   getDisasterByRecipient(
-    spendingType: 'award' | 'total',
+    spendingType: DisasterSpendingType,
     body: Record<string, unknown>,
     ctx: Context,
     deadlineAt?: number,
   ): Promise<RawDisasterBreakdownResponse> {
     ctx.log.debug('getDisasterByRecipient', { spendingType });
+    if (spendingType === 'loans')
+      return this.post('disaster/recipient/loans/', body, ctx, deadlineAt);
     return this.post(
       'disaster/recipient/spending/',
       { ...body, spending_type: spendingType },
@@ -1090,6 +1153,32 @@ export class USASpendingService {
   ): Promise<{ scope: string; geo_layer: string; results: RawDisasterGeoResult[] }> {
     ctx.log.debug('getDisasterByGeography');
     return this.post('disaster/spending_by_geography/', body, ctx, deadlineAt);
+  }
+
+  /** Published fiscal months, including the quarterly-only years. */
+  async getSubmissionPeriods(ctx: Context, deadlineAt: number) {
+    return submissionPeriods(
+      await this.get<unknown>('references/submission_periods/', ctx, undefined, deadlineAt),
+    );
+  }
+
+  /** Spending Explorer returns all groups in one response, irrespective of the tool's display limit. */
+  async getBudgetBreakdown(
+    type: string,
+    filters: {
+      fy: number;
+      period: number;
+      agency?: number;
+      budget_function?: string | undefined;
+      budget_subfunction?: string | undefined;
+      object_class?: string | undefined;
+    },
+    ctx: Context,
+    deadlineAt: number,
+  ) {
+    return spendingReport(
+      await this.post<unknown>('spending/', { type, filters }, ctx, deadlineAt),
+    );
   }
 
   // --- Federal accounts ---
@@ -1110,13 +1199,14 @@ export class USASpendingService {
   searchFederalAccounts(
     body: Record<string, unknown>,
     ctx: Context,
+    deadlineAt?: number,
   ): Promise<RawFederalAccountSearchResponse> {
     ctx.log.debug('searchFederalAccounts', {
       keyword: body.keyword,
       page: body.page,
       limit: body.limit,
     });
-    return this.post<RawFederalAccountSearchResponse>('federal_accounts/', body, ctx);
+    return this.post<RawFederalAccountSearchResponse>('federal_accounts/', body, ctx, deadlineAt);
   }
 
   /**
@@ -1185,27 +1275,30 @@ export class USASpendingService {
     searchText: string,
     limit: number,
     ctx: Context,
+    deadlineAt?: number,
   ): Promise<{ results: RawNaicsAutocomplete[] }> {
     ctx.log.debug('autocompleteNaics', { searchText });
-    return this.post('autocomplete/naics/', { search_text: searchText, limit }, ctx);
+    return this.post('autocomplete/naics/', { search_text: searchText, limit }, ctx, deadlineAt);
   }
 
   autocompletePsc(
     searchText: string,
     limit: number,
     ctx: Context,
+    deadlineAt?: number,
   ): Promise<{ results: RawPscAutocomplete[] }> {
     ctx.log.debug('autocompletePsc', { searchText });
-    return this.post('autocomplete/psc/', { search_text: searchText, limit }, ctx);
+    return this.post('autocomplete/psc/', { search_text: searchText, limit }, ctx, deadlineAt);
   }
 
   autocompleteCfda(
     searchText: string,
     limit: number,
     ctx: Context,
+    deadlineAt?: number,
   ): Promise<{ results: RawCfdaAutocomplete[] }> {
     ctx.log.debug('autocompleteCfda', { searchText });
-    return this.post('autocomplete/cfda/', { search_text: searchText, limit }, ctx);
+    return this.post('autocomplete/cfda/', { search_text: searchText, limit }, ctx, deadlineAt);
   }
 
   /**
@@ -1253,9 +1346,15 @@ export class USASpendingService {
     searchText: string,
     limit: number,
     ctx: Context,
+    deadlineAt?: number,
   ): Promise<{ results: RawRecipientAutocomplete[] }> {
     ctx.log.debug('autocompleteRecipient', { searchText });
-    return this.post('autocomplete/recipient/', { search_text: searchText, limit }, ctx);
+    return this.post(
+      'autocomplete/recipient/',
+      { search_text: searchText, limit },
+      ctx,
+      deadlineAt,
+    );
   }
 
   /**
@@ -1266,12 +1365,14 @@ export class USASpendingService {
     searchText: string,
     limit: number,
     ctx: Context,
+    deadlineAt?: number,
   ): Promise<RawLocationAutocompleteResponse> {
     ctx.log.debug('autocompleteLocation', { searchText });
     return this.post(
       'autocomplete/location/',
       { search_text: searchText, limit: Math.min(limit, LOCATION_AUTOCOMPLETE_LIMIT_MAX) },
       ctx,
+      deadlineAt,
     );
   }
 }

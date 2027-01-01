@@ -8,7 +8,8 @@
 
 import { z } from '@cyanheads/mcp-ts-core';
 import { type AgencyFilters, applyAgencyFilters } from './agency-filters.js';
-import { type DateRange, resolveDateRange } from './dates.js';
+import { keywordIdVariants } from './award-identifiers.js';
+import { type AWARD_DATE_TYPE, type DateRange, resolveDateRange } from './dates.js';
 import {
   describeLocation,
   LocationFilterSchema,
@@ -16,6 +17,7 @@ import {
   resolveLocation,
   type SentLocation,
 } from './locations.js';
+import { textVariants } from './text-variants.js';
 
 const PARENT_RECIPIENT_SCOPE =
   'A -P recipient ID covers awards USAspending attributes to that parent. Historical parent attribution can vary. For the entity’s own awards, use the returned -C ID for awards recorded with a parent or the returned -R ID for awards recorded without one. Check both when usaspending_search_recipients returns both. Use returned IDs directly.';
@@ -26,6 +28,106 @@ export const RECIPIENT_FILTER_DESCRIPTION = `recipient_id from usaspending_searc
 /** Disclose the attribution scope of an effective, normalized parent ID. */
 export function parentRecipientNotice(recipientId: string | undefined): string | undefined {
   return recipientId?.endsWith('-P') ? PARENT_RECIPIENT_SCOPE : undefined;
+}
+
+/** The award page endpoint requires integers. Analytics and transaction rows accept cents. */
+export function amountFields(scope: 'award-search' | 'analytics' | 'prime') {
+  const bound = (scope === 'award-search' ? z.int() : z.number()).optional();
+  const unit = scope === 'award-search' ? 'whole USD' : 'USD';
+  const subaward =
+    scope === 'prime' ? '' : ' In subaward mode this tests each subaward’s own amount.';
+  return {
+    award_amount_min: bound.describe(
+      `Inclusive minimum in ${unit} for the current total award obligation, or total subsidy cost for a loan. This selects whole awards independently of individual transaction amounts.${subaward}`,
+    ),
+    award_amount_max: bound.describe(
+      `Inclusive maximum in ${unit} on the same basis as award_amount_min. Either bound can be used alone. Zero and negative bounds are valid.`,
+    ),
+  };
+}
+
+type RangeInput = {
+  date_type?: z.infer<typeof AWARD_DATE_TYPE>;
+  award_amount_min?: number | undefined;
+  award_amount_max?: number | undefined;
+};
+
+/** Shared echo fields for explicit choices. Defaults stay absent. */
+export const RANGE_ENRICHMENT = {
+  applied_date_type: z
+    .string()
+    .optional()
+    .describe('Explicit date basis sent with the time period'),
+  applied_award_amount_min: z.number().optional().describe('Inclusive lower bound sent in USD'),
+  applied_award_amount_max: z.number().optional().describe('Inclusive upper bound sent in USD'),
+};
+
+/** Validate after per-field precedence and date filling, before any directory lookup. */
+export function rangeError(input: RangeInput | undefined, period: DateRange | undefined) {
+  if (input?.date_type && !period)
+    return {
+      reason: 'date_type_requires_range',
+      message: 'date_type needs at least one nonblank date bound.',
+    } as const;
+  const min = input?.award_amount_min;
+  const max = input?.award_amount_max;
+  if (min !== undefined && max !== undefined && min > max)
+    return {
+      reason: 'award_amount_range_inverted',
+      message: `award_amount_min (${min}) exceeds award_amount_max (${max}).`,
+    } as const;
+  return;
+}
+
+/** Send a single inclusive band, preserving zero on either side. */
+export function applyRanges(
+  filters: Record<string, unknown>,
+  period: DateRange | undefined,
+  input: RangeInput,
+) {
+  // `filled` belongs in the response notice only.
+  if (period)
+    filters.time_period = [
+      {
+        start_date: period.start_date,
+        end_date: period.end_date,
+        ...(input.date_type ? { date_type: input.date_type } : {}),
+      },
+    ];
+  const { award_amount_min: min, award_amount_max: max } = input;
+  if (min !== undefined || max !== undefined)
+    filters.award_amounts = [
+      {
+        ...(min !== undefined ? { lower_bound: min } : {}),
+        ...(max !== undefined ? { upper_bound: max } : {}),
+      },
+    ];
+}
+
+/** Keep the date and amount echoes aligned with the effective range inputs. */
+export function rangeEcho(input: RangeInput | undefined, period: DateRange | undefined) {
+  return {
+    ...(input?.date_type ? { applied_date_type: input.date_type } : {}),
+    ...(input?.award_amount_min !== undefined
+      ? { applied_award_amount_min: input.award_amount_min }
+      : {}),
+    ...(input?.award_amount_max !== undefined
+      ? { applied_award_amount_max: input.award_amount_max }
+      : {}),
+    ...(period
+      ? { applied_time_period_start: period.start_date, applied_time_period_end: period.end_date }
+      : {}),
+  };
+}
+
+/** Separate from page guidance so exhausted and unknown-total pages keep their bounds too. */
+export function amountNotice(input: RangeInput | undefined): string | undefined {
+  const parts: string[] = [];
+  if (input?.award_amount_min !== undefined)
+    parts.push(`award_amount_min=${input.award_amount_min}`);
+  if (input?.award_amount_max !== undefined)
+    parts.push(`award_amount_max=${input.award_amount_max}`);
+  return parts.length ? `Applied ${parts.join(', ')} (USD).` : undefined;
 }
 
 /** Values selected after merge precedence, before an upstream request. */
@@ -39,7 +141,7 @@ interface EffectiveFilters {
 export function normalizeEffectiveFilters(
   f: EffectiveFilters,
 ):
-  | EffectiveFilters
+  | (EffectiveFilters & { keywordNotice?: string })
   | { reason: 'invalid_keyword' | 'invalid_naics_code' | 'invalid_recipient_id'; message: string } {
   const keywords = f.keywords?.filter((keyword) => keyword.trim().length > 0);
   if (keywords?.some((keyword) => keyword.length < 3))
@@ -48,6 +150,17 @@ export function normalizeEffectiveFilters(
       message:
         'Effective keywords must contain at least three characters; whitespace-only entries are ignored, and whitespace in nonblank keywords is significant.',
     };
+  const expanded = new Set<string>();
+  let added = false;
+  for (const term of keywords ?? []) {
+    for (const spelling of textVariants(term)) {
+      if (spelling.length < 3) continue;
+      for (const variant of keywordIdVariants(spelling)) {
+        expanded.add(variant);
+        added ||= variant !== term;
+      }
+    }
+  }
   const naics: string[] = [];
   for (const raw of f.naics_codes ?? []) {
     const text = raw.trim();
@@ -100,7 +213,12 @@ export function normalizeEffectiveFilters(
         'filters.recipient_id must be a hexadecimal 8-4-4-4-12 hash followed by -P, -C, or -R (case-insensitive) from usaspending_search_recipients.',
     };
   return {
-    ...(keywords?.length ? { keywords } : {}),
+    ...(expanded.size ? { keywords: [...expanded] } : {}),
+    ...(added
+      ? {
+          keywordNotice: `Searched spelling or identifier variants of the supplied keywords ${JSON.stringify(keywords)}.`,
+        }
+      : {}),
     ...(naics.length ? { naics_codes: naics } : {}),
     ...(recipient
       ? {
@@ -323,7 +441,7 @@ export const CODE_FILTER_FIELDS = {
     )
     .optional()
     .describe(
-      'Filter by Disaster Emergency Fund Codes (DEF), e.g. ["Z"], or ["L", "M", "N", "O", "P"] for COVID-19: 1–3 letters or digits, sent uppercased. Discover codes with usaspending_autocomplete_filters type=def_code. Matches awards of any type funded under any of these codes. Amounts cover the whole matching award, not the share funded by the code, and DEF-filtered totals can be negative. An unknown code is rejected with the list of codes USAspending accepts.',
+      'Filter by Disaster Emergency Fund Codes (DEF), e.g. ["Z"], or ["L", "M", "N", "O", "P"] for COVID-19: 1–3 letters or digits, sent uppercased. Discover codes with usaspending_autocomplete_filters type=def_code. Matches awards of any type funded under any of these codes. Amounts can include funding from other codes. For the share attributed to each code use usaspending_spending_by_category with category=defc and spending_level=award_financial. DEF-filtered totals can be negative. An unknown code is rejected with the list of codes USAspending accepts.',
     ),
 };
 
@@ -517,7 +635,7 @@ const RECIPIENT_LOCATION_DIFFERENCE =
  */
 export const LOCATION_FILTER_FIELDS = {
   place_of_performance_location: LocationFilterSchema.describe(
-    'Filter by place of performance — where the work is done. Resolve state, county, or district codes with usaspending_autocomplete_filters type=location. Blank fields are ignored, and an all-blank object is no location filter. The location sent is echoed as applied_location.',
+    'Filter by place of performance — where the work is done. Resolve country, state, county, or district codes with usaspending_autocomplete_filters type=location. Blank fields are ignored, and an all-blank object is no location filter. The location sent is echoed as applied_location.',
   ),
   recipient_location: locationFilterTwin('filters.place_of_performance_location').describe(
     `Same as filters.place_of_performance_location, ${RECIPIENT_LOCATION_DIFFERENCE}`,
@@ -671,7 +789,8 @@ export function buildFilters(
         naics_codes?: string[] | undefined;
         time_period_start?: string | undefined;
         time_period_end?: string | undefined;
-      } & CodeFilterInput &
+      } & RangeInput &
+        CodeFilterInput &
         ContractFilterInput &
         AgencyFilters)
     | null,
@@ -694,8 +813,6 @@ export function buildFilters(
   const contracts = normalizeContractFilters(f);
   applyContractFilters(filters, contracts);
   const timePeriod = resolveDateRange(f.time_period_start, f.time_period_end);
-  if (timePeriod) {
-    filters.time_period = [{ start_date: timePeriod.start_date, end_date: timePeriod.end_date }];
-  }
+  applyRanges(filters, timePeriod, f);
   return { filters, timePeriod, codes, contracts };
 }

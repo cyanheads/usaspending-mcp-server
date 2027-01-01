@@ -16,6 +16,7 @@ import type {
 import { getUSASpendingService } from '@/services/usaspending/usaspending-service.js';
 import { countLimit, LimitClampSchema, limitClampTrailer } from './count-limit.js';
 import {
+  AWARD_TYPE_CODES,
   AWARD_TYPE_GROUP_LIST,
   AWARD_TYPE_GROUP_NAMES_LIST,
   awardTypeCodesField,
@@ -25,6 +26,7 @@ import {
 } from './filters.js';
 import { formatCurrency } from './formatting.js';
 import { emptyPageNotice, formatPaginationLine } from './pagination.js';
+import { lookupSpelling, textVariants } from './text-variants.js';
 
 /**
  * The breakdown endpoints' page maximum. The same input pages the geography ranking,
@@ -50,6 +52,9 @@ const RECIPIENT_TOTAL_CEILING = 10_000;
 function mapTotals(totals: RawDisasterTotals | null | undefined) {
   if (!totals) return;
   const mapped = {
+    ...(typeof totals.face_value_of_loan === 'number'
+      ? { face_value_of_loan: totals.face_value_of_loan }
+      : {}),
     ...(typeof totals.obligation === 'number' ? { obligation: totals.obligation } : {}),
     ...(typeof totals.outlay === 'number' ? { outlay: totals.outlay } : {}),
     ...(typeof totals.total_budgetary_resources === 'number'
@@ -111,52 +116,60 @@ const AMOUNT_COVERAGE_SCHEMA = z.object({
     .describe('Requested codes excluded from amounts; omitted when unknown'),
 });
 
+const geoScope = z.enum(['place_of_performance', 'recipient_location']);
+const geoLayer = z.enum(['state', 'county', 'district']);
+
 export const disasterSpendingTool = tool('usaspending_disaster_spending', {
   title: 'Disaster and Emergency Spending',
   description:
-    'Fetch disaster and emergency supplemental spending broken down by agency, CFDA assistance program, recipient, or geography, or request an overview. Find DEF codes in usaspending_autocomplete_filters with type def_code. Filter by those codes to select emergency appropriations, then check amount_coverage before interpreting amounts: award breakdowns and geography cover the provider COVID grouping, while overview and agency total cover all requested codes. Rows and award counts can match codes outside the monetary scope.',
+    'Fetch disaster and emergency supplemental spending broken down by agency, CFDA assistance program, recipient, or geography, or request an overview. Find DEF codes in usaspending_autocomplete_filters with type def_code. Filter by those codes to select emergency appropriations, then check amount_coverage before interpreting amounts: award and loan breakdowns and geography cover the provider COVID grouping, while overview and agency total cover all requested codes. Rows and award counts can match codes outside the monetary scope.',
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: true },
 
   input: z.object({
     dimension: z
       .enum(['overview', 'agency', 'cfda', 'recipient', 'geography'])
       .describe(
-        'Breakdown axis: overview (top-level totals and DEF code funding), agency (by awarding agency), cfda (by assistance program), recipient (by recipient), geography (by state/county)',
+        'Choose overview for top-level totals and DEF funding, agency for funding agencies, cfda for assistance programs, recipient for recipients or geography for the selected geo_layer and geo_scope.',
       ),
     spending_type: z
-      .enum(['award', 'total'])
+      .enum(['award', 'total', 'loans'])
       .default('award')
       .describe(
-        'Data type for the agency dimension: award (award-level obligations and outlays) or total (includes direct non-award spending, plus total budgetary resources). Ignored for cfda, recipient, and overview, which report award-level amounts either way; the geography dimension is not user-controllable and always reports obligation-based amounts.',
+        'Choose award (default) for award obligations and outlays, or loans for matching loan face values. Agency total also covers direct non-award spending and budgetary resources. On cfda and recipient, total behaves like award. Geography reports obligations unless loans is selected. Overview ignores this choice.',
       ),
     filters: z
       .object({
         def_codes: CODE_FILTER_FIELDS.def_codes.describe(
-          'DEF codes, 1–3 letters or digits, sent uppercased. Optional for overview; required for breakdowns. Amount coverage is reported separately: award breakdowns and geography aggregate only the provider COVID grouping; matching rows and counts may include other codes. Overview and agency total cover all requested codes. Find codes in usaspending_autocomplete_filters with type def_code.',
+          'DEF codes of 1–3 letters or digits, sent uppercased. Optional for overview and required for each breakdown. Check amount_coverage before comparing amounts.',
         ),
         award_type_codes: awardTypeCodesField(
-          `Award type codes or group names (${AWARD_TYPE_GROUP_NAMES_LIST}; array or comma-separated string): ${AWARD_TYPE_GROUP_LIST}; groups may be mixed. Dimension cfda accepts assistance groups only (grants, direct_payments, loans, other). Ignored with a notice on overview and on agency with spending_type "total".`,
+          `Award type codes or group names (${AWARD_TYPE_GROUP_NAMES_LIST}; array or comma-separated string): ${AWARD_TYPE_GROUP_LIST}; groups may be mixed. Dimension cfda accepts assistance groups only (grants, direct_payments, loans, other). Loan breakdowns take only loan codes or the loans group. Ignored with a notice on overview and on agency with spending_type "total".`,
         ),
         query: z
           .string()
           .optional()
           .describe(
-            'Recipient search text, trimmed before sending. Omitted or blank means no query filter. Ignored with a notice on other dimensions.',
+            'Recipient search text, trimmed before sending. A confirmed zero triggers alternate spellings for punctuation, accents and repeated spaces. Omitted or blank means no query filter. Ignored with a notice on other dimensions.',
           ),
-        geo_layer: z
-          .enum(['state', 'county'])
+        geo_layer: geoLayer
           .optional()
-          .describe('Geographic layer for geography dimension (state or county)'),
+          .describe('Geography only. Group by state (default), county or congressional district.'),
+        geo_scope: geoScope
+          .optional()
+          .describe('Geography only. Use place_of_performance (default) or recipient_location.'),
       })
       .strict()
       .optional()
-      .describe(
-        'Filters — def_codes is required for all non-overview dimensions (agency, cfda, recipient, geography)',
-      ),
+      .describe('Choose emergency funding codes and optional breakdown filters.'),
     limit: LIMIT.schema.describe(
-      'Results per page. Default 10, at most 100 per call. Breakdowns rank obligations descending before pagination; geography ranks aggregated_amount. Agency award without award_type_codes collects all provider pages before ranking, so a smaller limit does not reduce that upstream work. Ignored for overview.',
+      'Results per page. Default 10, at most 100 per call. Highest obligations or loan face value first. A smaller limit does not reduce upstream work for geography or for agency award and loan breakdowns without award_type_codes. Ignored for overview.',
     ),
-    page: z.number().int().min(1).default(1).describe('Page number (1-based)'),
+    page: z
+      .number()
+      .int()
+      .min(1)
+      .default(1)
+      .describe('Page number (1-based, ignored for overview)'),
   }),
 
   // Agent-facing context: the dimension applied and pagination for non-overview dimensions.
@@ -169,7 +182,10 @@ export const disasterSpendingTool = tool('usaspending_disaster_spending', {
       .describe(
         'Award type codes sent, comma-separated (omitted on overview and on agency with spending_type "total")',
       ),
-    applied_query: z.string().optional().describe('Trimmed recipient query sent upstream'),
+    applied_query: z
+      .string()
+      .optional()
+      .describe('Trimmed recipient query. The notice lists any alternate spellings searched.'),
     totalCount: z
       .number()
       .optional()
@@ -209,10 +225,12 @@ export const disasterSpendingTool = tool('usaspending_disaster_spending', {
       'Scope of all monetary fields, including geography amounts/per-capita and totals; independent of row membership and counts',
     ),
     dimension: z.string().describe('Breakdown dimension returned'),
+    geo_scope: geoScope.optional().describe('Location scope applied for geography'),
+    geo_layer: geoLayer.optional().describe('Area granularity applied for geography'),
     spending_type: z
       .string()
       .describe(
-        'Data type returned — award/total for agency; the requested value echoed for cfda and recipient, whose amounts do not vary with it; obligation for geography; spending for overview',
+        'Effective measure for geography (obligation or face_value_of_loan), spending for overview, requested award, total or loans mode for other breakdowns',
       ),
     overview: z
       .object({
@@ -220,10 +238,19 @@ export const disasterSpendingTool = tool('usaspending_disaster_spending', {
           .number()
           .optional()
           .describe('Total budget authority in USD across all emergency supplementals'),
-        award_obligations: z.number().optional().describe('Total award obligations in USD'),
+        award_obligations: z
+          .number()
+          .optional()
+          .describe('Award obligations in USD, distinct from loan face value'),
         award_outlays: z.number().optional().describe('Total award outlays in USD'),
-        face_value_of_loans: z.number().optional().describe('Face value of loan guarantees in USD'),
-        total_obligations: z.number().optional().describe('Total obligations in USD'),
+        face_value_of_loans: z
+          .number()
+          .optional()
+          .describe('Face value of direct and guaranteed loans in USD'),
+        total_obligations: z
+          .number()
+          .optional()
+          .describe('Financial obligations in USD, distinct from loan face value'),
         total_outlays: z.number().optional().describe('Total outlays in USD'),
         unobligated_balance: z.number().optional().describe('Unobligated balance in USD'),
         funding_by_def_code: z
@@ -244,10 +271,16 @@ export const disasterSpendingTool = tool('usaspending_disaster_spending', {
       .describe('Top-level overview totals (dimension=overview only)'),
     totals: z
       .object({
+        face_value_of_loan: z
+          .number()
+          .optional()
+          .describe('Provider total face value of matching loans in USD across pages'),
         obligation: z
           .number()
           .optional()
-          .describe('Obligations in USD across the matching result set, within amount_coverage'),
+          .describe(
+            'Financial obligations in USD within amount_coverage, distinct from the face value of loans',
+          ),
         outlay: z
           .number()
           .optional()
@@ -265,7 +298,7 @@ export const disasterSpendingTool = tool('usaspending_disaster_spending', {
       })
       .optional()
       .describe(
-        'Totals across every matching row, as reported upstream — not a sum of this page. Present for the agency, cfda, and recipient dimensions; the members depend on dimension and spending_type. Absent for overview and geography.',
+        'Totals as reported by USAspending for the matching set. Values can vary between requests. Present for the agency, cfda, and recipient dimensions; the members depend on dimension and spending_type. Absent for overview and geography.',
       ),
     results: z
       .array(
@@ -279,7 +312,10 @@ export const disasterSpendingTool = tool('usaspending_disaster_spending', {
               ),
             code: z.string().optional().describe('Code (agency code, CFDA number, DEF code, etc.)'),
             name: z.string().optional().describe('Item name or description'),
-            obligation: z.number().optional().describe('Obligation amount in USD'),
+            obligation: z
+              .number()
+              .optional()
+              .describe('Financial obligation in USD, distinct from the face value of a loan'),
             outlay: z.number().optional().describe('Outlay amount in USD'),
             total_budgetary_resources: z
               .number()
@@ -291,12 +327,12 @@ export const disasterSpendingTool = tool('usaspending_disaster_spending', {
             face_value_of_loan: z
               .number()
               .optional()
-              .describe('Face value of loan guarantees in USD (loans spending_type)'),
+              .describe('Face value in USD of matching direct or guaranteed loans'),
             shape_code: z
               .string()
               .optional()
               .describe(
-                'Geographic code (geography dimension). Absent on the unattributed row: spending with no recorded place of performance, which still ranks and counts as an area.',
+                'Geographic code (geography dimension). Absent on the unattributed row: spending with no location recorded for the selected scope, which still ranks and counts as an area.',
               ),
             display_name: z
               .string()
@@ -307,7 +343,9 @@ export const disasterSpendingTool = tool('usaspending_disaster_spending', {
             aggregated_amount: z
               .number()
               .optional()
-              .describe('Obligation-based spending amount in USD (geography dimension)'),
+              .describe(
+                'Obligation or loan face value in USD, as identified by spending_type (geography)',
+              ),
             population: z
               .number()
               .optional()
@@ -315,7 +353,7 @@ export const disasterSpendingTool = tool('usaspending_disaster_spending', {
             per_capita: z
               .number()
               .optional()
-              .describe('Obligation-based spending per capita in USD (geography dimension)'),
+              .describe('Obligation or loan face value per capita in USD (geography)'),
           })
           .describe(
             'Disaster spending breakdown entry by dimension (agency, CFDA, recipient, or geography)',
@@ -340,6 +378,13 @@ export const disasterSpendingTool = tool('usaspending_disaster_spending', {
 
   errors: [
     {
+      reason: 'loan_award_type_mismatch',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'A loan breakdown includes an award type outside the loan group.',
+      retryable: false,
+      recovery: `Choose loans or a subset of ${AWARD_TYPE_CODES.loans.join(', ')} in filters.award_type_codes, or omit the filter.`,
+    },
+    {
       reason: 'missing_def_codes',
       code: JsonRpcErrorCode.ValidationError,
       when: 'A non-overview dimension has no DEF codes.',
@@ -348,9 +393,18 @@ export const disasterSpendingTool = tool('usaspending_disaster_spending', {
         'Find codes in usaspending_autocomplete_filters with type def_code. Provide at least one code in filters.def_codes, or use dimension "overview" without codes.',
     },
     {
+      reason: 'api_rejected',
+      code: JsonRpcErrorCode.InvalidParams,
+      when: 'USAspending explains why it rejected the request.',
+      retryable: false,
+      thrownBy: 'service',
+      recovery:
+        'Correct the value named in the USAspending error before retrying. Check supported codes with usaspending_autocomplete_filters. If access was denied, ask the server operator to check access.',
+    },
+    {
       reason: 'api_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'USAspending.gov API is unreachable or returns an error.',
+      when: 'USAspending.gov is unreachable or returned a server error or unreadable response.',
       retryable: true,
       thrownBy: 'service',
       recovery: 'The API may be temporarily down. Retry the request after a few seconds.',
@@ -362,7 +416,7 @@ export const disasterSpendingTool = tool('usaspending_disaster_spending', {
       retryable: true,
       thrownBy: 'service',
       recovery:
-        'By dimension — agency award without filters.award_type_codes: pass fewer filters.def_codes or retry later; all provider pages must be collected before ranking, so a smaller limit does not reduce that work. agency total, agency award with filters.award_type_codes, cfda, recipient: pass fewer filters.def_codes or a smaller limit, then retry. geography: pass fewer filters.def_codes, then retry. overview: narrow with optional filters.def_codes; filtered requests can still time out, so retry later, or call dimension "agency" with filters.def_codes (e.g. ["L"]), spending_type "total", and limit 100 for per-agency obligations and outlays plus overall totals.',
+        'For loans, try fewer filters.def_codes or narrow recipients with filters.query. Agency loans without award types also require all pages. By dimension — agency award without filters.award_type_codes: pass fewer filters.def_codes or retry later; all provider pages must be collected before ranking, so a smaller limit does not reduce that work. agency total, agency award with filters.award_type_codes, cfda, recipient: pass fewer filters.def_codes or a smaller limit, then retry. geography: pass fewer filters.def_codes, then retry. overview: narrow with optional filters.def_codes; filtered requests can still time out, so retry later, or call dimension "agency" with filters.def_codes (e.g. ["L"]), spending_type "total", and limit 100 for per-agency obligations and outlays plus overall totals.',
     },
   ],
 
@@ -383,7 +437,15 @@ export const disasterSpendingTool = tool('usaspending_disaster_spending', {
     const svc = getUSASpendingService();
     const deadlineAt = svc.disasterDeadline();
     const defCodes = normalizeCodeFilters({ def_codes: input.filters?.def_codes }).def_codes;
-    const awardTypeCodes = normalizeAwardTypeCodes(input.filters?.award_type_codes);
+    const loans = input.spending_type === 'loans' && input.dimension !== 'overview';
+    const requestedTypes = normalizeAwardTypeCodes(input.filters?.award_type_codes);
+    if (loans && requestedTypes?.some((code) => !AWARD_TYPE_CODES.loans.includes(code))) {
+      throw ctx.fail('loan_award_type_mismatch', 'Loan breakdowns require loan award types.');
+    }
+    // Geography changes its measure independently of the awards it counts.
+    const awardTypeCodes =
+      requestedTypes ??
+      (loans && input.dimension === 'geography' ? AWARD_TYPE_CODES.loans : undefined);
     const notices: string[] = [];
     const query = input.filters?.query?.trim();
     const awardTypeIgnoredForAgencyTotal =
@@ -392,6 +454,8 @@ export const disasterSpendingTool = tool('usaspending_disaster_spending', {
       Boolean(awardTypeCodes) && input.dimension !== 'overview' && !awardTypeIgnoredForAgencyTotal;
     const ignoredFilters: string[] = [];
     if (query && input.dimension !== 'recipient') ignoredFilters.push('filters.query');
+    if (input.filters?.geo_scope && input.dimension !== 'geography')
+      ignoredFilters.push('filters.geo_scope');
     if (input.filters?.geo_layer && input.dimension !== 'geography')
       ignoredFilters.push('filters.geo_layer');
     if (awardTypeCodes && input.dimension === 'overview')
@@ -411,7 +475,7 @@ export const disasterSpendingTool = tool('usaspending_disaster_spending', {
     const filterBody: Record<string, unknown> = {};
     if (defCodes?.length) filterBody.def_codes = defCodes;
     if (awardTypeApplies && awardTypeCodes) filterBody.award_type_codes = awardTypeCodes;
-    if (query && input.dimension === 'recipient') filterBody.query = query;
+    // The recipient branch adds its query per spelling, keeping the other filters fixed.
     if (Object.keys(filterBody).length > 0) baseBody.filter = filterBody;
 
     if (input.dimension === 'overview') {
@@ -460,7 +524,11 @@ export const disasterSpendingTool = tool('usaspending_disaster_spending', {
       };
     }
 
-    // Overview, returned above, ignores limit, so only paged dimensions clamp it.
+    if (loans) {
+      notices.push(
+        'Face value covers matching loans. The provider does not allocate principal by DEF code.',
+      );
+    }
     const limit = LIMIT.apply(ctx, 'limit', input.limit);
     if (limit.notice) notices.push(limit.notice);
 
@@ -468,7 +536,12 @@ export const disasterSpendingTool = tool('usaspending_disaster_spending', {
     // top-level limit/page are silently ignored (upstream always returns its default page).
     const paginationBody: DisasterBreakdownRequest = {
       ...baseBody,
-      pagination: { page: input.page, limit: limit.applied, sort: 'obligation', order: 'desc' },
+      pagination: {
+        page: input.page,
+        limit: limit.applied,
+        sort: loans ? 'face_value_of_loan' : 'obligation',
+        order: 'desc',
+      },
     };
 
     const coverageForBreakdown = async () => {
@@ -486,7 +559,7 @@ export const disasterSpendingTool = tool('usaspending_disaster_spending', {
               ? 'Amounts are unavailable for the requested DEF codes; retained zeros are not evidence of zero actual spending.'
               : 'Amounts cover only the supported COVID DEF codes; other requested codes are excluded from monetary values.';
         notices.push(
-          `${scope} Row membership and award counts can cover more codes than amounts. This scope applies to obligations, outlays, totals and derived geography amounts/per-capita. Use agency spending_type total for all-code financial activity, or general category/geography DEF filters for whole matching award amounts, not DEF-funded shares.`,
+          `${scope} Row membership and award counts can cover more codes than amounts. This scope applies to obligations, outlays, loan face value, totals and geography amounts per capita. Use agency spending_type total for all-code financial activity. General geography DEF filters give matching amounts, not DEF-funded shares. For code-specific financial amounts use usaspending_spending_by_category with category defc and spending_level award_financial.`,
         );
       }
       return coverage;
@@ -502,13 +575,27 @@ export const disasterSpendingTool = tool('usaspending_disaster_spending', {
         deadlineAt,
       );
     } else if (input.dimension === 'cfda') {
-      rawResults = await svc.getDisasterByCfda(paginationBody, ctx, deadlineAt);
-    } else if (input.dimension === 'recipient') {
-      rawResults = await svc.getDisasterByRecipient(
+      rawResults = await svc.getDisasterByCfda(
         input.spending_type,
         paginationBody,
         ctx,
         deadlineAt,
+      );
+    } else if (input.dimension === 'recipient') {
+      rawResults = await lookupSpelling(
+        textVariants(query ?? ''),
+        (term) =>
+          svc.getDisasterByRecipient(
+            input.spending_type,
+            term
+              ? { ...paginationBody, filter: { ...paginationBody.filter, query: term } }
+              : paginationBody,
+            ctx,
+            deadlineAt,
+          ),
+        (page) => page.page_metadata?.total === 0 && page.results?.length === 0,
+        notices,
+        ctx,
       );
     } else {
       /**
@@ -517,11 +604,11 @@ export const disasterSpendingTool = tool('usaspending_disaster_spending', {
        * returns HTTP 422. Default to obligation — total obligated dollars, the comparable
        * default measure — and report that as the effective spending_type.
        */
-      const geoSpendingType = 'obligation';
+      const geoSpendingType = loans ? 'face_value_of_loan' : 'obligation';
       const geoBody = {
         ...baseBody,
         geo_layer: input.filters?.geo_layer ?? 'state',
-        scope: 'place_of_performance',
+        scope: input.filters?.geo_scope ?? 'place_of_performance',
         spending_type: geoSpendingType,
       };
       const data = await svc.getDisasterByGeography(geoBody, ctx, deadlineAt);
@@ -575,6 +662,8 @@ export const disasterSpendingTool = tool('usaspending_disaster_spending', {
         dimension: 'geography',
         amount_coverage: coverage,
         spending_type: geoSpendingType,
+        geo_scope: geoBody.scope,
+        geo_layer: geoBody.geo_layer,
         results: pageAreas,
         page_metadata: { has_next: hasNext, page: input.page, total, limit: limit.applied },
       };
@@ -649,6 +738,11 @@ export const disasterSpendingTool = tool('usaspending_disaster_spending', {
     const lines: string[] = [
       `## Disaster/Emergency Spending — ${escapeMarkdownInline(result.dimension)}${result.spending_type !== 'spending' ? ` (${escapeMarkdownInline(result.spending_type)})` : ''}`,
     ];
+    if (result.geo_scope && result.geo_layer) {
+      lines.push(
+        `**Scope:** ${escapeMarkdownInline(result.geo_scope)} | **Layer:** ${escapeMarkdownInline(result.geo_layer)}`,
+      );
+    }
     if (result.amount_coverage) {
       const coverage = result.amount_coverage;
       lines.push(
@@ -695,6 +789,9 @@ export const disasterSpendingTool = tool('usaspending_disaster_spending', {
     if (result.totals) {
       const t = result.totals;
       const parts = [
+        t.face_value_of_loan !== undefined
+          ? `Loan face value ${formatCurrency(t.face_value_of_loan)}`
+          : undefined,
         t.obligation !== undefined ? `Obligation ${formatCurrency(t.obligation)}` : undefined,
         t.outlay !== undefined ? `Outlay ${formatCurrency(t.outlay)}` : undefined,
         t.total_budgetary_resources !== undefined
@@ -702,7 +799,7 @@ export const disasterSpendingTool = tool('usaspending_disaster_spending', {
           : undefined,
         t.award_count !== undefined ? `Awards ${t.award_count.toLocaleString()}` : undefined,
       ].filter(Boolean);
-      lines.push(`**Totals:** ${parts.join(' · ')} _(all matching rows, not this page)_`);
+      lines.push(`**Totals:** ${parts.join(' · ')} _(provider totals across pages)_`);
     }
 
     if (result.page_metadata) {
@@ -715,7 +812,7 @@ export const disasterSpendingTool = tool('usaspending_disaster_spending', {
       const showBudgetary = result.results.some((r) => r.total_budgetary_resources !== undefined);
       lines.push('');
       lines.push(
-        `| Name/Display | ID | Code | Shape | Obligation | Outlay |${showBudgetary ? ' Budgetary Resources |' : ''} Aggregated | Population | Per Capita | Loans | Awards |`,
+        `| Name/Display | ID | Code | Shape | Obligation | Outlay |${showBudgetary ? ' Budgetary Resources |' : ''} Aggregated | Population | Per Capita | Loan Face Value | Awards |`,
       );
       lines.push(
         `|:-------------|:---|:-----|:------|:-----------|:-------|${showBudgetary ? ':--------------------|' : ''}:-----------|:-----------|:-----------|:------|:-------|`,
@@ -723,7 +820,9 @@ export const disasterSpendingTool = tool('usaspending_disaster_spending', {
       for (const r of result.results) {
         const label =
           result.dimension === 'geography' && r.shape_code === undefined
-            ? 'Unattributed (no place of performance recorded)'
+            ? result.geo_scope === 'recipient_location'
+              ? 'Unattributed (no recipient location recorded)'
+              : 'Unattributed (no place of performance recorded)'
             : r.display_name && r.name && r.display_name !== r.name
               ? `${r.display_name} (${r.name})`
               : (r.display_name ?? r.name ?? 'N/A');

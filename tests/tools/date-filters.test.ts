@@ -100,6 +100,54 @@ beforeEach(() => {
   });
 });
 
+describe.each(TOOLS)('$name — date basis', (tool: ToolCase) => {
+  it.each(['action_date', 'new_awards_only'])(
+    'sends %s within the resolved period',
+    async (date_type) => {
+      const result = await tool.run({ date_type, time_period_end: '2026-9-30' });
+      expect(result.isError).toBeFalsy();
+      expect(tool.sent().time_period).toEqual([
+        { start_date: '2007-10-01', end_date: '2026-09-30', date_type },
+      ]);
+      expect(result.structuredContent).toMatchObject({
+        applied_date_type: date_type,
+        applied_time_period_start: '2007-10-01',
+      });
+      expect(textOf(result)).toContain(date_type);
+      expect(textOf(result)).toContain('filters.time_period_start');
+    },
+  );
+  it('rejects unsupported date selectors before I/O', async () => {
+    const date_type = tool.name === 'usaspending_search_awards' ? 'unknown' : 'last_modified_date';
+    const result = await tool.run({ date_type, time_period_start: '2024-1-1' });
+    expect(result.structuredContent).toMatchObject({ error: { code: -32602 } });
+    expect(textOf(result)).toContain('date_type');
+    expect(tool.mock).not.toHaveBeenCalled();
+  });
+  it('rejects an explicit basis without dates', async () => {
+    const result = await tool.run({
+      date_type: 'action_date',
+      time_period_start: '   ',
+      time_period_end: '',
+    });
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        data: {
+          reason: 'date_type_requires_range',
+          recovery: { hint: expect.stringContaining('date_type') },
+        },
+      },
+    });
+    expect(textOf(result)).toContain('date_type_requires_range');
+    expect(tool.mock).not.toHaveBeenCalled();
+  });
+  it('omits any basis when resolving a single date without one', async () => {
+    const result = await tool.run({ time_period_end: '2025-1-2' });
+    expect(result.structuredContent).not.toHaveProperty('applied_date_type');
+    expect(tool.sent().time_period).toEqual([{ start_date: '2007-10-01', end_date: '2025-01-02' }]);
+  });
+});
+
 describe.each(TOOLS)('$name — unchanged date behavior', (tool: ToolCase) => {
   it('sends both supplied ends and echoes them on both surfaces', async () => {
     const result = await tool.run({
@@ -120,6 +168,11 @@ describe.each(TOOLS)('$name — unchanged date behavior', (tool: ToolCase) => {
       expect(result.structuredContent).toHaveProperty(
         'notice',
         'Totals and every breakdown are restricted to award type codes A, B, C, D (contract default); excluded categories are not agency-wide zero spending.',
+      );
+    } else if (tool.name === 'usaspending_spending_by_geography') {
+      expect(result.structuredContent).toHaveProperty(
+        'notice',
+        'If loans are present, their amounts reflect original subsidy cost (the estimated cost to the government, which can be negative). For face value, see loan_value on individual usaspending_search_awards loan rows or total_face_value_loan_amount for the selected recipient and period on usaspending_get_recipient.',
       );
     } else {
       expect(result.structuredContent).not.toHaveProperty('notice');

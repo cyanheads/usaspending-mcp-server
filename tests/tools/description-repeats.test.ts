@@ -147,6 +147,9 @@ describe('usaspending_search_awards points each nested twin at its top-level fie
     place_of_performance_location: 'location_filter',
     time_period_start: 'time_period.start_date',
     time_period_end: 'time_period.end_date',
+    date_type: 'time_period.date_type',
+    award_amount_min: 'award_amount_min',
+    award_amount_max: 'award_amount_max',
   };
   /** Twins that validate unlike their top-level field: a list of keywords, and no default award types. */
   const RESHAPED = new Set(['keywords', 'award_type_codes']);

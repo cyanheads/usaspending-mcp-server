@@ -12,6 +12,7 @@ import { countLimit, LimitClampSchema, limitClampTrailer } from './count-limit.j
 import { accountFiscalYearSchema, normalizeAccountFiscalYear } from './fiscal-year.js';
 import { formatCurrency } from './formatting.js';
 import { emptyPageNotice, formatPaginationLine } from './pagination.js';
+import { lookupSpelling, spellingDeadline, textVariants } from './text-variants.js';
 
 /** The `federal_accounts/` page maximum. */
 const LIMIT = countLimit({ tool: 'usaspending_search_federal_accounts', default: 10, cap: 100 });
@@ -27,7 +28,9 @@ export const searchFederalAccountsTool = tool('usaspending_search_federal_accoun
     keyword: z
       .string()
       .optional()
-      .describe('Filter accounts by name or title keyword (e.g., "defense", "transportation")'),
+      .describe(
+        'Filter accounts by name or title keyword (e.g., "defense", "transportation"). A confirmed zero triggers alternate spellings for punctuation, accents and repeated spaces.',
+      ),
     agency_identifier: z
       .string()
       .optional()
@@ -105,7 +108,7 @@ export const searchFederalAccountsTool = tool('usaspending_search_federal_accoun
       .string()
       .optional()
       .describe(
-        'A reduced limit, and empty-page guidance — directs callers to an earlier page when past a positive total, or echoes applied filters and suggests broadening when zero accounts match. Absent when neither applies.',
+        'A reduced limit, alternate spellings searched and empty-page guidance — directs callers to an earlier page when past a positive total, or echoes applied filters and suggests broadening when zero accounts match. Absent when none applies.',
       ),
   },
 
@@ -116,9 +119,18 @@ export const searchFederalAccountsTool = tool('usaspending_search_federal_accoun
 
   errors: [
     {
+      reason: 'api_rejected',
+      code: JsonRpcErrorCode.InvalidParams,
+      when: 'USAspending explains why it rejected the request.',
+      retryable: false,
+      thrownBy: 'service',
+      recovery:
+        'Correct the value named in the USAspending error before retrying. If access was denied, ask the server operator to check access.',
+    },
+    {
       reason: 'api_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'USAspending.gov API is unreachable or returns an error.',
+      when: 'USAspending.gov is unreachable or returned a server error or unreadable response.',
       retryable: true,
       thrownBy: 'service',
       recovery: 'The API may be temporarily down. Retry the request after a few seconds.',
@@ -149,7 +161,6 @@ export const searchFederalAccountsTool = tool('usaspending_search_federal_accoun
       page: input.page,
       limit: limit.applied,
     };
-    if (keyword) body.keyword = keyword;
     if (agencyIdentifier || typeof input.fiscal_year === 'number') {
       body.filters = {
         ...(agencyIdentifier ? { agency_identifier: agencyIdentifier } : {}),
@@ -157,7 +168,17 @@ export const searchFederalAccountsTool = tool('usaspending_search_federal_accoun
       };
     }
 
-    const data = await svc.searchFederalAccounts(body, ctx);
+    const terms = textVariants(keyword ?? '');
+    const deadline = spellingDeadline(svc, terms);
+    const notices = limit.notice ? [limit.notice] : [];
+    const data = await lookupSpelling(
+      terms,
+      (term) =>
+        svc.searchFederalAccounts(term ? { ...body, keyword: term } : body, ctx, ...deadline),
+      (page) => page.count === 0 && page.results?.length === 0,
+      notices,
+      ctx,
+    );
     const fiscalYear = normalizeAccountFiscalYear(data.fy);
 
     const results = ((data.results as unknown[]) ?? []).map((r) => {
@@ -191,7 +212,6 @@ export const searchFederalAccountsTool = tool('usaspending_search_federal_accoun
       has_next: hasNext,
     });
 
-    const notices = limit.notice ? [limit.notice] : [];
     if (results.length === 0) {
       const filterParts: string[] = [];
       if (keyword) filterParts.push(`keyword="${keyword}"`);

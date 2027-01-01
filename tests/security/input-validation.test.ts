@@ -1080,12 +1080,16 @@ describe('Security — undeclared argument keys are rejected, not stripped', () 
       ),
     );
     expect(paths.sort()).toEqual([
+      'usaspending_budget_breakdown filters',
       'usaspending_disaster_spending filters',
       'usaspending_search_awards filters',
       'usaspending_search_awards filters.place_of_performance_location',
       'usaspending_search_awards filters.recipient_location',
       'usaspending_search_awards location_filter',
       'usaspending_search_awards time_period',
+      'usaspending_search_transactions filters',
+      'usaspending_search_transactions filters.place_of_performance_location',
+      'usaspending_search_transactions filters.recipient_location',
       'usaspending_spending_by_category filters',
       'usaspending_spending_by_category filters.place_of_performance_location',
       'usaspending_spending_by_category filters.recipient_location',

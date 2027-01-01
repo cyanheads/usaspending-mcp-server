@@ -155,7 +155,10 @@ describe('spendingByCategoryTool category enum (#80)', () => {
 
     const schema = await advertisedInputSchema(spendingByCategoryTool);
     const props = schema.properties as Record<string, Record<string, unknown>>;
-    expect(Object.keys(props)).toEqual(['category', 'filters', 'limit', 'page']);
+    expect(Object.keys(props)).toEqual(['spending_level', 'category', 'filters', 'limit', 'page']);
+    expect(props.spending_level).toMatchObject({
+      enum: ['transactions', 'awards', 'award_financial'],
+    });
     expect(props.category).toMatchObject({ type: 'string', enum: [...CANONICAL_CATEGORIES] });
     expect(schema.required).toEqual(['category']);
     expect(schema.additionalProperties).toBe(false);
@@ -322,7 +325,10 @@ describe('spendingByCategoryTool dimension alias and recipient value (#155)', ()
       ),
     );
     const props = actual.properties as Record<string, Record<string, unknown>>;
-    expect(Object.keys(props)).toEqual(['category', 'filters', 'limit', 'page']);
+    expect(Object.keys(props)).toEqual(['spending_level', 'category', 'filters', 'limit', 'page']);
+    expect(props.spending_level).toMatchObject({
+      enum: ['transactions', 'awards', 'award_financial'],
+    });
     expect(props.category).toMatchObject({ type: 'string', enum: [...CANONICAL_CATEGORIES] });
     expect((props.category?.enum as string[]) ?? []).not.toContain('recipient');
     expect(props).not.toHaveProperty('dimension');

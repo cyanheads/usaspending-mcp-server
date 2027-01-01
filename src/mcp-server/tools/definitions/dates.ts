@@ -26,6 +26,29 @@ export const ISO_DATE_PATTERN = /^\d{4}-\d{1,2}-\d{1,2}$/;
 
 const DATE_FORMAT_MESSAGE = 'Expected a date as YYYY-MM-DD (e.g. 2024-01-31)';
 
+const ANALYTICS_BASES = ['action_date', 'new_awards_only'] as const;
+
+/** Omission matters at cumulative levels, where action_date narrows the default. */
+export function analyticsDateType(scope: 'prime' | 'geography' | 'time') {
+  const awards =
+    scope === 'time'
+      ? ''
+      : ' For cumulative totals the default selects awards signed by the end with a latest action on or after the start. action_date tests the latest action instead. new_awards_only narrows the default to awards signed in range.';
+  const subawards =
+    scope === 'prime'
+      ? ''
+      : ' For subawards omit this or use action_date for the subaward action date.';
+  return z
+    .enum(ANALYTICS_BASES)
+    .optional()
+    .describe(
+      `Requires at least one date bound. Transactions default to action_date. new_awards_only requires both the transaction and the award signature in range.${awards}${subawards}`,
+    );
+}
+
+/** Only award search offers a modification date range. */
+export const AWARD_DATE_TYPE = z.enum([...ANALYTICS_BASES, 'last_modified_date']).optional();
+
 /**
  * A date input that also accepts `""` — what form-based clients send for an
  * untouched field — as "no date". The union follows the form-client convention:

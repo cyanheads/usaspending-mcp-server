@@ -14,6 +14,8 @@ export interface RawAwardSummary {
   'Awarding SubAgency Code'?: string | null;
   agency_slug?: string | null;
   'Base Obligation Date'?: string | null;
+  'COVID-19 Obligations'?: number | null;
+  'COVID-19 Outlays'?: number | null;
   'Contract Award Type'?: string | null;
   Description?: string | null;
   'End Date'?: string | null;
@@ -22,7 +24,10 @@ export interface RawAwardSummary {
   'Funding Sub Agency'?: string | null;
   'Funding Sub Agency Code'?: string | null;
   generated_internal_id?: string;
+  'Infrastructure Obligations'?: number | null;
+  'Infrastructure Outlays'?: number | null;
   'Issued Date'?: string | null;
+  'Last Date to Order'?: string | null;
   'Last Modified Date'?: string | null;
   'Loan Value'?: number | null;
   'Place of Performance City Code'?: string | null;
@@ -151,6 +156,7 @@ export interface RawAwardDetail {
     type_of_contract_pricing_description?: string | null;
     extent_competed?: string | null;
     extent_competed_description?: string | null;
+    solicitation_identifier?: string | null;
     solicitation_procedures?: string | null;
     solicitation_procedures_description?: string | null;
     type_set_aside?: string | null;
@@ -478,8 +484,7 @@ export interface RawBudgetaryResources {
 }
 
 /**
- * Raw `search/spending_by_geography/` row. The endpoint returns these five fields
- * and no award count.
+ * Raw `search/spending_by_geography/` row. Only award-level results include outlays.
  */
 export interface RawGeographyResult {
   aggregated_amount?: number | null;
@@ -487,6 +492,7 @@ export interface RawGeographyResult {
   per_capita?: number | null;
   population?: number | null;
   shape_code?: string | null;
+  total_outlays?: number | null;
 }
 
 /**
@@ -505,6 +511,7 @@ export interface RawSpendingByCategoryResult {
   id?: number | string | null;
   name?: string | null;
   recipient_id?: string | null;
+  total_outlays?: number | null;
   uei?: string | null;
 }
 
@@ -571,15 +578,24 @@ export interface RawDisasterOverview {
  */
 export interface RawDisasterTotals {
   award_count?: number | null;
+  face_value_of_loan?: number | null;
   obligation?: number | null;
   outlay?: number | null;
   total_budgetary_resources?: number | null;
 }
 
-/** Nested paging request shared by disaster breakdowns; provider sorting is fixed to obligations. */
+/** Breakdown route selector. Geography uses its own measure vocabulary. */
+export type DisasterSpendingType = 'award' | 'total' | 'loans';
+
+/** Nested paging request shared by disaster breakdowns, ranked by the requested measure. */
 export interface DisasterBreakdownRequest extends Record<string, unknown> {
   filter?: { def_codes?: string[]; award_type_codes?: string[]; query?: string };
-  pagination: { page: number; limit: number; sort: 'obligation'; order: 'desc' };
+  pagination: {
+    page: number;
+    limit: number;
+    sort: 'obligation' | 'face_value_of_loan';
+    order: 'desc';
+  };
 }
 
 /** Raw disaster breakdown response (agency/cfda/recipient) */
@@ -795,13 +811,14 @@ export const LOCATION_AUTOCOMPLETE_LIMIT_MAX = 100;
  * Raw response from POST /autocomplete/location/. `limit` applies to each bucket on
  * its own, an empty bucket is omitted, and a search matching nothing answers
  * `results: {}`. Names are uppercase upstream spellings (`U.S. VIRGIN ISLANDS`).
- * The `countries`, `cities`, `zip_codes`, and `districts_original` buckets also
+ * The `cities`, `zip_codes`, and `districts_original` buckets also
  * arrive and are not read.
  */
 export interface RawLocationAutocompleteResponse {
   count?: number | null;
   messages?: string[] | null;
   results?: {
+    countries?: Array<{ country_code?: string | null; country_name?: string | null }> | null;
     /** 5-digit state + county FIPS code in `county_fips`. */
     counties?: Array<{
       country_name?: string | null;

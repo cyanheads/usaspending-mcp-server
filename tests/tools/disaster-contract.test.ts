@@ -63,6 +63,207 @@ afterEach(() => {
   upstream.service = undefined;
 });
 
+describe('disaster loan breakdowns', () => {
+  const loans = { spending_type: 'loans' as const, filters: { def_codes: ['P'] } };
+  const pagination = { page: 1, limit: 10, sort: 'face_value_of_loan', order: 'desc' };
+  const sent = (index = 0) => JSON.parse(String(fetchMock.mock.calls[index]?.[1]?.body));
+
+  it.each(['cfda', 'recipient', 'agency'] as const)(
+    'keeps provider totals and ranks %s by loan face value',
+    async (dimension) => {
+      const recipient = dimension === 'recipient';
+      const query = recipient ? { query: 'REDACTED' } : {};
+      reply({
+        totals: { face_value_of_loan: 219, obligation: -6, outlay: null },
+        results: [
+          {
+            description: 'REDACTED DUE TO PII',
+            id: null,
+            face_value_of_loan: 112,
+            obligation: -3,
+            outlay: 1,
+          },
+          { face_value_of_loan: 0 },
+          { face_value_of_loan: null },
+        ],
+        page_metadata: { page: 1, total: recipient ? 10_000 : 4, hasNext: true },
+        messages: ['Provider notice'],
+      });
+      const result = await runToolContract(disasterSpendingTool, {
+        dimension,
+        spending_type: 'loans',
+        filters: { def_codes: ['p'], award_type_codes: 'loans, f003', ...query },
+      });
+      expect(result.isError).toBeFalsy();
+      expect(fetchMock).toHaveBeenCalledOnce();
+      expect(fetchMock.mock.calls[0]?.[0]).toBe(`${BASE}disaster/${dimension}/loans/`);
+      expect(sent()).toEqual({
+        filter: { def_codes: ['P'], award_type_codes: ['07', '08', 'F003', 'F004'], ...query },
+        pagination,
+      });
+      expect(result.structuredContent).toHaveProperty('totals', {
+        face_value_of_loan: 219,
+        obligation: -6,
+      });
+      expect(result.structuredContent).toHaveProperty('results', [
+        { name: 'REDACTED DUE TO PII', face_value_of_loan: 112, obligation: -3, outlay: 1 },
+        { face_value_of_loan: 0 },
+        {},
+      ]);
+      const text = textOf(result);
+      for (const value of [
+        'Loan face value $219',
+        '$112',
+        '$0',
+        'REDACTED DUE TO PII',
+        'Provider notice',
+        'principal',
+      ]) {
+        expect(text).toContain(value);
+      }
+      if (recipient) {
+        expect(result.structuredContent).toMatchObject({
+          applied_query: 'REDACTED',
+          truncated: true,
+        });
+        expect(text).toContain('10,000');
+      }
+    },
+  );
+
+  it.each([1, 2, 3, 4])(
+    'globally ranks the unfiltered agency loan pages before selecting page %i',
+    async (page) => {
+      reply({
+        totals: { face_value_of_loan: 93 },
+        results: [
+          { code: '077', face_value_of_loan: 4, obligation: 100 },
+          { code: '014', face_value_of_loan: 4, obligation: 0 },
+        ],
+        page_metadata: { hasNext: true, total: 3 },
+      });
+      reply({
+        results: [{ code: '073', face_value_of_loan: 85, obligation: 1 }],
+        page_metadata: { hasNext: false, total: 3 },
+      });
+      const result = await runToolContract(disasterSpendingTool, {
+        ...loans,
+        dimension: 'agency',
+        page,
+        limit: 1,
+      });
+      for (const i of [0, 1]) {
+        expect(sent(i)).toEqual({
+          filter: { def_codes: ['P'] },
+          pagination: { ...pagination, page: i + 1, limit: 100 },
+        });
+      }
+      expect(result.structuredContent).toMatchObject({
+        totals: { face_value_of_loan: 93 },
+        results: [[{ code: '073' }], [{ code: '014' }], [{ code: '077' }], []][page - 1],
+        page_metadata: { has_next: page < 3, page, total: 3, limit: 1 },
+      });
+      expect(textOf(result)).toContain(['073', '014', '077', 'past the end'][page - 1]!);
+    },
+  );
+
+  it.each(['agency', 'cfda', 'recipient', 'geography'] as const)(
+    'rejects mixed non-loan codes before %s I/O',
+    async (dimension) => {
+      const result = await runToolContract(disasterSpendingTool, {
+        dimension,
+        spending_type: 'loans',
+        filters: { def_codes: ['P'], award_type_codes: ['loan', 'A'] },
+      });
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          data: {
+            reason: 'loan_award_type_mismatch',
+            recovery: { hint: expect.stringContaining('07, 08, F003, F004') },
+          },
+        },
+      });
+      expect(textOf(result)).toContain('07, 08, F003, F004');
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(referenceMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it('limits the loan geography counts to loans, and keeps the recipient location and partial coverage', async () => {
+    reply({
+      results: [
+        { amount: 0, shape_code: '5307', population: 20, per_capita: 0 },
+        { amount: 12, shape_code: null, per_capita: null, award_count: 1 },
+      ],
+    });
+    const result = await runToolContract(disasterSpendingTool, {
+      dimension: 'geography',
+      spending_type: 'loans',
+      limit: 1,
+      filters: { def_codes: ['P', 'Z'], geo_scope: 'recipient_location', geo_layer: 'district' },
+    });
+    expect(sent()).toEqual({
+      filter: { def_codes: ['P', 'Z'], award_type_codes: ['07', '08', 'F003', 'F004'] },
+      scope: 'recipient_location',
+      geo_layer: 'district',
+      spending_type: 'face_value_of_loan',
+    });
+    expect(result.structuredContent).toMatchObject({
+      geo_scope: 'recipient_location',
+      geo_layer: 'district',
+      spending_type: 'face_value_of_loan',
+      applied_award_type_codes: '07, 08, F003, F004',
+      amount_coverage: { status: 'partial' },
+      results: [{ aggregated_amount: 12, award_count: 1 }],
+      truncated: true,
+    });
+    expect(result.structuredContent).not.toHaveProperty('results.0.per_capita');
+    for (const value of [
+      'recipient_location',
+      'district',
+      'face_value_of_loan',
+      'no recipient location',
+      'partial',
+      'page 2',
+    ]) {
+      expect(textOf(result)).toContain(value);
+    }
+  });
+
+  it('retains the explicit loan subset, geography default and unavailable zero', async () => {
+    reply({ results: [{ amount: 0, per_capita: 0, award_count: 4 }] });
+    const result = await runToolContract(disasterSpendingTool, {
+      dimension: 'geography',
+      spending_type: 'loans',
+      filters: { def_codes: ['Z'], award_type_codes: 'f003' },
+    });
+    expect(sent()).toMatchObject({
+      filter: { award_type_codes: ['F003'] },
+      scope: 'place_of_performance',
+    });
+    expect(result.structuredContent).toMatchObject({
+      amount_coverage: { status: 'unavailable' },
+      results: [{ aggregated_amount: 0, per_capita: 0, award_count: 4 }],
+    });
+    expect(textOf(result)).toContain('not evidence of zero');
+  });
+
+  it('keeps overview independent of loans and out-of-scope geography filters', async () => {
+    reply({ spending: { face_value_of_loans: 0 } });
+    const result = await runToolContract(disasterSpendingTool, {
+      dimension: 'overview',
+      spending_type: 'loans',
+      filters: { award_type_codes: ['A'], geo_scope: 'recipient_location' },
+    });
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(`${BASE}disaster/overview/`);
+    expect(result.structuredContent).toMatchObject({
+      spending_type: 'spending',
+      overview: { face_value_of_loans: 0 },
+    });
+    expect(textOf(result)).toContain('filters.geo_scope');
+  });
+});
+
 describe('disaster monetary scope and reference failures', () => {
   it.each(['agency', 'cfda', 'recipient', 'geography'] as const)(
     'mirrors all known amount scopes on %s without changing raw numbers/counts',
@@ -292,22 +493,29 @@ describe('disaster monetary scope and reference failures', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it('propagates direct-handler cancellation during a later agency page without returning partial rows', async () => {
-    const caller = new AbortController();
-    reply({ results: [{ id: 'partial' }], page_metadata: { hasNext: true } });
-    fetchMock.mockImplementationOnce(async (_url, init) => {
-      caller.abort();
-      throw init?.signal?.reason;
-    });
-    await expect(
-      disasterSpendingTool.handler(
-        disasterSpendingTool.input.parse({ dimension: 'agency', filters: { def_codes: ['L'] } }),
-        createMockContext({ signal: caller.signal, errors: disasterSpendingTool.errors }),
-      ),
-    ).rejects.toMatchObject({ code: JsonRpcErrorCode.RequestCancelled });
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(referenceMock).not.toHaveBeenCalled();
-  });
+  it.each(['award', 'loans'] as const)(
+    'propagates cancellation during a later agency %s page without partial rows',
+    async (spending_type) => {
+      const caller = new AbortController();
+      reply({ results: [{ id: 'partial' }], page_metadata: { hasNext: true } });
+      fetchMock.mockImplementationOnce(async (_url, init) => {
+        caller.abort();
+        throw init?.signal?.reason;
+      });
+      await expect(
+        disasterSpendingTool.handler(
+          disasterSpendingTool.input.parse({
+            dimension: 'agency',
+            spending_type,
+            filters: { def_codes: ['L'] },
+          }),
+          createMockContext({ signal: caller.signal, errors: disasterSpendingTool.errors }),
+        ),
+      ).rejects.toMatchObject({ code: JsonRpcErrorCode.RequestCancelled });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(referenceMock).not.toHaveBeenCalled();
+    },
+  );
 
   it('shares the primary call deadline with metadata without losing an otherwise complete result', async () => {
     vi.useFakeTimers();
@@ -346,44 +554,49 @@ describe('disaster monetary scope and reference failures', () => {
     expect(referenceMock).toHaveBeenCalledTimes(1);
   });
 
-  it('returns a page-walk deadline failure with declared recovery on both surfaces', async () => {
-    vi.useFakeTimers();
-    fetchMock.mockImplementationOnce(async () => {
-      await new Promise<void>((resolve) => setTimeout(resolve, 30_000));
-      return Response.json({ results: [{ id: 'partial' }], page_metadata: { hasNext: true } });
-    });
-    fetchMock.mockImplementationOnce(
-      async (_url, init) =>
-        new Promise<Response>((_resolve, reject) =>
-          init?.signal?.addEventListener('abort', () => reject(init.signal?.reason)),
-        ),
-    );
-    upstream.service = new USASpendingService({} as AppConfig, {} as StorageService, {
-      baseUrl: BASE,
-      timeoutMs: 60_000,
-      retryBudgetMs: 60_000,
-    });
-    const pending = runToolContract(disasterSpendingTool, {
-      dimension: 'agency',
-      filters: { def_codes: ['L'] },
-    });
-    await vi.advanceTimersByTimeAsync(45_001);
-    const result = await pending;
-    expect(result.structuredContent).toMatchObject({
-      error: {
-        code: JsonRpcErrorCode.Timeout,
-        data: {
-          reason: 'api_timeout',
-          recovery: { hint: expect.stringContaining('all provider pages') },
+  it.each(['award', 'loans'] as const)(
+    'returns a %s page-walk deadline failure with declared recovery on both surfaces',
+    async (spending_type) => {
+      vi.useFakeTimers();
+      fetchMock.mockImplementationOnce(async () => {
+        await new Promise<void>((resolve) => setTimeout(resolve, 30_000));
+        return Response.json({ results: [{ id: 'partial' }], page_metadata: { hasNext: true } });
+      });
+      fetchMock.mockImplementationOnce(
+        async (_url, init) =>
+          new Promise<Response>((_resolve, reject) =>
+            init?.signal?.addEventListener('abort', () => reject(init.signal?.reason)),
+          ),
+      );
+      upstream.service = new USASpendingService({} as AppConfig, {} as StorageService, {
+        baseUrl: BASE,
+        timeoutMs: 60_000,
+        retryBudgetMs: 60_000,
+      });
+      const pending = runToolContract(disasterSpendingTool, {
+        dimension: 'agency',
+        spending_type,
+        filters: { def_codes: ['L'] },
+      });
+      await vi.advanceTimersByTimeAsync(45_001);
+      const result = await pending;
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.Timeout,
+          data: {
+            reason: 'api_timeout',
+            recovery: { hint: expect.stringContaining('all provider pages') },
+          },
         },
-      },
-    });
-    expect(result.structuredContent).not.toHaveProperty('results');
-    expect(textOf(result)).toContain('api_timeout');
-    expect(textOf(result)).toContain('all provider pages');
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(referenceMock).not.toHaveBeenCalled();
-  });
+      });
+      expect(result.structuredContent).not.toHaveProperty('results');
+      expect(textOf(result)).toContain('api_timeout');
+      expect(textOf(result)).toContain('all provider pages');
+      if (spending_type === 'loans') expect(textOf(result)).toContain('filters.query');
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(referenceMock).not.toHaveBeenCalled();
+    },
+  );
 
   it('rejects malformed DEF shapes locally while retaining upstream unknown-code detail', async () => {
     const invalid = await runToolContract(disasterSpendingTool, {

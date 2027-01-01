@@ -98,6 +98,43 @@ afterEach(() => {
 });
 
 describe('usaspending_search_awards — current sort shape', () => {
+  it.each([
+    ['idvs', 'Award Amount'],
+    ['loans', 'Loan Value'],
+    ['contracts', 'Award Amount'],
+  ])(
+    'returns the modification date and only requests the IDV ordering deadline where supported: %s',
+    async (group, sort) => {
+      answer([
+        {
+          'Last Modified Date': '2026-12-10 13:34:39',
+          'Last Date to Order': '2030-12-31',
+          'End Date': null,
+          agency_slug: 'national-aeronautics-and-space-administration',
+        },
+      ]);
+      const result = await run({ award_type: group });
+      expect(result.isError).toBeFalsy();
+      const body = await sentBody();
+      expect(body.sort).toBe(sort);
+      expect(body.fields).toContain('Last Modified Date');
+      expect(body.fields).toContain('Awarding Agency');
+      expect(body.fields).not.toContain('Awarding Agency Code');
+      expect(body.fields.includes('Last Date to Order')).toBe(group === 'idvs');
+      expect(searchAwardsTool.output.parse(result.structuredContent).results).toEqual([
+        {
+          last_modified_date: '2026-12-10',
+          agency_slug: 'national-aeronautics-and-space-administration',
+          ...(group === 'idvs' ? { last_date_to_order: '2030-12-31' } : {}),
+        },
+      ]);
+      const text = textOf(result);
+      expect(text).toContain('2026-12-10');
+      expect(text).not.toContain('13:34:39');
+      expect(text.includes('2030-12-31')).toBe(group === 'idvs');
+    },
+  );
+
   it('sends contracts sorted by Award Amount when both sort and award types are omitted', async () => {
     answer();
     const result = await run({ keyword: 'bridge' });
@@ -159,6 +196,98 @@ const rejectedCases = GROUPS.flatMap((g) =>
 
 const recoveryOf = (reason: string) =>
   searchAwardsTool.errors?.find((e) => e.reason === reason)?.recovery;
+
+describe('DEF-funded shares on prime awards', () => {
+  const infra = ['Infrastructure Obligations', 'Infrastructure Outlays'];
+  const covid = ['COVID-19 Obligations', 'COVID-19 Outlays'];
+  const row = {
+    'Award Amount': 54_886_012.74,
+    'Infrastructure Obligations': 312_534.78,
+    'Infrastructure Outlays': 1_489_532.58,
+    'COVID-19 Obligations': 0,
+    'COVID-19 Outlays': -1_000,
+  };
+
+  it.each(['Z', '1', 'L', 'M', 'N', 'O', 'P', 'U', 'V', 'AAA'])(
+    'selects only amounts for %s',
+    async (code) => {
+      answer([row]);
+      const result = await run({ def_codes: [code.toLowerCase()] });
+      const request = await sentBody();
+      const expected = code === 'AAA' ? [] : ['Z', '1'].includes(code) ? infra : covid;
+      expect(request.filters.def_codes).toEqual([code]);
+      expect(request.fields.filter((key) => [...infra, ...covid].includes(key))).toEqual(expected);
+      expect(request.sort).toBe('Award Amount');
+      const output = searchAwardsTool.output.parse(result.structuredContent);
+      expect(output.results).toEqual([
+        {
+          award_amount: 54_886_012.74,
+          ...(expected === infra
+            ? { infrastructure_obligations: 312_534.78, infrastructure_outlays: 1_489_532.58 }
+            : {}),
+          ...(expected === covid ? { covid19_obligations: 0, covid19_outlays: -1_000 } : {}),
+        },
+      ]);
+      const text = textOf(result);
+      for (const amount of ['$312,534.78', '$1,489,532.58'])
+        expect(text.includes(amount)).toBe(expected === infra);
+      for (const amount of ['$0', '-$1,000'])
+        expect(text.includes(amount)).toBe(expected === covid);
+    },
+  );
+
+  it.each([...infra, ...covid])('forwards %s and keeps loan fields and cursor', async (sort) => {
+    answer([{ ...row, 'Loan Value': 12, 'COVID-19 Outlays': null }]);
+    const result = await run({
+      award_type: 'loans',
+      def_codes: ['AAA'],
+      filters: { def_codes: ['z', 'v'] },
+      sort,
+      order: 'asc',
+      last_record_sort_value: '-1.50',
+      last_record_unique_id: 17,
+    });
+    expect(result.isError).toBeFalsy();
+    expect(await sentBody()).toMatchObject({
+      fields: expect.arrayContaining([...infra, ...covid, 'Loan Value']),
+      filters: { def_codes: ['Z', 'V'] },
+      sort,
+      order: 'asc',
+      last_record_sort_value: '-1.50',
+      last_record_unique_id: 17,
+    });
+    const out = searchAwardsTool.output.parse(result.structuredContent).results[0];
+    expect(out).toMatchObject({
+      loan_value: 12,
+      infrastructure_obligations: 312_534.78,
+      covid19_obligations: 0,
+    });
+    expect(out).not.toHaveProperty('covid19_outlays');
+    expect(textOf(result)).not.toContain('COVID-19 Outlays:');
+    expect(callsTo(COUNT_ENDPOINT)).toHaveLength(2);
+  });
+
+  it.each([
+    { sort: 'COVID-19 Obligations', def_codes: ['Z'] },
+    { sort: 'Infrastructure Outlays', def_codes: ['Z'], filters: { def_codes: ['L'] } },
+    { sort: 'COVID-19 Outlays' },
+    { sort: 'Infrastructure Obligations', subawards: true, def_codes: ['1'] },
+  ])('rejects inactive sorts before I/O: $sort', async (args) => {
+    const result = await run(args);
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: -32007,
+        data: {
+          reason: 'unsupported_sort',
+          retryable: false,
+          recovery: { hint: expect.stringMatching(/omit sort/) },
+        },
+      },
+    });
+    expect(textOf(result)).toContain('omit sort');
+    expect(http.calls).toHaveLength(0);
+  });
+});
 
 describe('usaspending_search_awards — award-type-aware sort (#60)', () => {
   it('defaults a loan search to Loan Value and requests the loan fields', async () => {
@@ -1117,6 +1246,27 @@ describe('usaspending_search_awards — award_type alias, group names, and comma
 });
 
 describe('usaspending_search_awards — mixed_award_type_groups pre-I/O refusal (#157)', () => {
+  it('distinguishes requested and omitted codes for each partial group', async () => {
+    const result = await run({ award_type_codes: ['a', '02', '03', '04', '05'] });
+    expect(http.calls).toHaveLength(0);
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        data: {
+          recovery: { hint: expect.stringContaining('The full grants group adds F001, F002') },
+        },
+      },
+    });
+    expect(textOf(result)).toContain('contracts (A); grants (02, 03, 04, 05)');
+    expect(textOf(result)).toContain('The full contracts group adds B, C, D');
+    expect(textOf(result)).toContain('The full grants group adds F001, F002');
+  });
+
+  it('counts zero as a separate filter in mixed-group recovery', async () => {
+    const result = await run({ award_type_codes: ['A', '02'], filters: { award_amount_max: 0 } });
+    expect(textOf(result)).toContain('matches_by_group');
+    expect(http.calls).toHaveLength(0);
+  });
+
   const MATCHES_SENTENCE =
     'A search of one group also reports matches_by_group, the match count in every group, when that count loads in time.';
   const OVER_TIME_SENTENCE =
@@ -1130,26 +1280,31 @@ describe('usaspending_search_awards — mixed_award_type_groups pre-I/O refusal 
         award_type_codes: ['A', 'B', 'C', 'D', '02', '03', '04', '05'],
       },
       'contracts (A, B, C, D); grants (02, 03, 04, 05)',
+      ' The full grants group adds F001, F002.',
     ],
     [
       'comma-separated group names',
       { recipient_name: 'Johns Hopkins University', award_type_codes: 'grants, contracts' },
       'contracts (A, B, C, D); grants (02, 03, 04, 05, F001, F002)',
+      '',
     ],
     [
       'award_type alias with loans and idvs ordered by AWARD_TYPE_GROUP_NAMES',
       { agency_name: 'NASA', award_type: 'loans, idvs' },
       'idvs (IDV_A, IDV_B, IDV_B_A, IDV_B_B, IDV_B_C, IDV_C, IDV_D, IDV_E); loans (07, 08, F003, F004)',
+      '',
     ],
     [
       'nested filters.award_type_codes out of canonical group order',
       { location_filter: { state: 'WA' }, filters: { award_type_codes: ['07', 'A', '08', 'B'] } },
       'contracts (A, B); loans (07, 08)',
+      ' The full contracts group adds C, D. The full loans group adds F003, F004.',
     ],
     [
       'time_period with other + direct_payments',
       { time_period: { start_date: '2024-01-01', end_date: '' }, award_type_codes: ['-1', '06'] },
       'direct_payments (06); other (-1)',
+      ' The full direct_payments group adds 10, F006, F007. The full other group adds 09, 11, F005, F008, F009, F010.',
     ],
     [
       'funding_agency_name + nested recipient_location',
@@ -1159,6 +1314,7 @@ describe('usaspending_search_awards — mixed_award_type_groups pre-I/O refusal 
         award_type_codes: 'loans, other',
       },
       'loans (07, 08, F003, F004); other (09, 11, -1, F005, F008, F009, F010)',
+      '',
     ],
     [
       'keyword + def_codes + naics_codes + federal_accounts + recipient_types',
@@ -1171,15 +1327,16 @@ describe('usaspending_search_awards — mixed_award_type_groups pre-I/O refusal 
         award_type_codes: ['A', '02'],
       },
       'contracts (A); grants (02)',
+      ' The full contracts group adds B, C, D. The full grants group adds 03, 04, 05, F001, F002.',
     ],
   ])(
     'refuses %s pre-I/O with AWARD_TYPE_GROUP_NAMES split and both conditional sentences',
-    async (_label, input, expectedSplit) => {
+    async (_label, input, expectedSplit, remaining) => {
       const result = await run(input);
 
       expect(result.isError).toBe(true);
       expect(http.calls).toHaveLength(0);
-      const expectedHint = `Prime award search takes one group per call. Search each separately: ${expectedSplit}. ${MATCHES_SENTENCE} ${OVER_TIME_SENTENCE}`;
+      const expectedHint = `Prime award search takes one group per call. Search each separately: ${expectedSplit}.${remaining} ${MATCHES_SENTENCE} ${OVER_TIME_SENTENCE}`;
       expect(result.structuredContent).toMatchObject({
         error: {
           code: -32007,
@@ -1214,7 +1371,7 @@ describe('usaspending_search_awards — mixed_award_type_groups pre-I/O refusal 
 
       expect(result.isError).toBe(true);
       expect(http.calls).toHaveLength(0);
-      const expectedHint = `Prime award search takes one group per call. Search each separately: contracts (A); grants (02). ${OVER_TIME_SENTENCE}`;
+      const expectedHint = `Prime award search takes one group per call. Search each separately: contracts (A); grants (02). The full contracts group adds B, C, D. The full grants group adds 03, 04, 05, F001, F002. ${OVER_TIME_SENTENCE}`;
       expect(result.structuredContent).toMatchObject({
         error: {
           code: -32007,
@@ -1241,7 +1398,7 @@ describe('usaspending_search_awards — mixed_award_type_groups pre-I/O refusal 
 
       expect(result.isError).toBe(true);
       expect(http.calls).toHaveLength(0);
-      const expectedHint = `Prime award search takes one group per call. Search each separately: contracts (A); grants (02). ${MATCHES_SENTENCE}`;
+      const expectedHint = `Prime award search takes one group per call. Search each separately: contracts (A); grants (02). The full contracts group adds B, C, D. The full grants group adds 03, 04, 05, F001, F002. ${MATCHES_SENTENCE}`;
       expect(result.structuredContent).toMatchObject({
         error: {
           code: -32007,

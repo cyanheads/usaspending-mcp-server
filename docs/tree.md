@@ -1,6 +1,6 @@
 # usaspending-mcp-server - Directory Structure
 
-Generated on: 2026-12-30 07:35:16
+Generated on: 2027-01-01 03:37:43
 
 ```text
 usaspending-mcp-server/
@@ -152,7 +152,9 @@ usaspending-mcp-server/
 │   │       └── definitions/
 │   │           ├── agency-filters.ts
 │   │           ├── autocomplete-filters.tool.ts
+│   │           ├── award-identifiers.ts
 │   │           ├── award-scope-filters.ts
+│   │           ├── budget-breakdown.tool.ts
 │   │           ├── count-limit.ts
 │   │           ├── dates.ts
 │   │           ├── disaster-spending.tool.ts
@@ -172,17 +174,24 @@ usaspending-mcp-server/
 │   │           ├── list-agencies.tool.ts
 │   │           ├── locations.ts
 │   │           ├── pagination.ts
+│   │           ├── prime-search-filters.ts
 │   │           ├── search-awards.tool.ts
 │   │           ├── search-federal-accounts.tool.ts
 │   │           ├── search-recipients.tool.ts
+│   │           ├── search-transactions.tool.ts
 │   │           ├── spending-by-category.tool.ts
 │   │           ├── spending-by-geography.tool.ts
+│   │           ├── spending-measures.ts
 │   │           ├── spending-over-time.tool.ts
 │   │           ├── subaward-search.ts
+│   │           ├── text-variants.ts
+│   │           ├── transaction-page.ts
 │   │           └── unavailable-sections.ts
 │   ├── services/
 │   │   └── usaspending/
 │   │       ├── idv-amounts.ts
+│   │       ├── spending-explorer.ts
+│   │       ├── transaction-search.ts
 │   │       ├── types.ts
 │   │       └── usaspending-service.ts
 │   └── index.ts
@@ -214,6 +223,8 @@ usaspending-mcp-server/
 │   │   └── usaspending-service.test.ts
 │   ├── tools/
 │   │   ├── autocomplete-filters.tool.test.ts
+│   │   ├── award-identifiers.test.ts
+│   │   ├── budget-breakdown.tool.test.ts
 │   │   ├── count-limit.test.ts
 │   │   ├── date-filters.test.ts
 │   │   ├── description-repeats.test.ts
@@ -244,11 +255,14 @@ usaspending-mcp-server/
 │   │   ├── search-federal-accounts.tool.test.ts
 │   │   ├── search-recipients.tool.test.ts
 │   │   ├── search-subawards.test.ts
+│   │   ├── search-transactions.tool.test.ts
 │   │   ├── spending-by-category.tool.test.ts
 │   │   ├── spending-by-geography.tool.test.ts
 │   │   ├── spending-code-filters.test.ts
 │   │   ├── spending-location-filters.test.ts
+│   │   ├── spending-measures.test.ts
 │   │   ├── spending-over-time.tool.test.ts
+│   │   ├── text-variants.test.ts
 │   │   └── tool-contract.test.ts
 │   └── utils/
 │       ├── dates.test.ts

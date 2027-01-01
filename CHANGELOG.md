@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.8.0](changelog/0.8.x/0.8.0.md) — 2026-12-31
+
+Trace federal obligations from budget categories to individual award actions with two new tools.
+
 ## [0.7.7](changelog/0.7.x/0.7.7.md) — 2026-12-30
 
 Add tool input aliases, award-type group and comma-list expansion with disaster spending echo, a pre-I/O prime mixed-group guard, and mcp-ts-core 0.13.29 on Bun 1.5.0.
